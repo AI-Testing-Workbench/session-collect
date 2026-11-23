@@ -1,0 +1,2 @@
+# session-collect
+用于采集TestAgent的session数据和session采集的规则
