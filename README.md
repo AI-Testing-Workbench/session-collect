@@ -1,2 +1,7 @@
 # session-collect
+
 用于采集TestAgent的session数据和session采集的规则
+
+session-manager是配置采集TestAgent的会话规则配置的项目
+
+session-collection是采集TestAgent的会话session数据的的项目
