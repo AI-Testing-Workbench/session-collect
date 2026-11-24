@@ -83,14 +83,12 @@ def test_resolve_sandbox_id_with_source(monkeypatch):
 
 def test_settings_parsing_from_env(monkeypatch):
     monkeypatch.setenv("SANDBOX_ID", "sbx-x")
-    monkeypatch.setenv("TOOL_ERROR_RATE_THRESHOLD", "0.08")
     monkeypatch.setenv("SCAN_ALIGN_TO_HOUR", "no")
     monkeypatch.setenv("SCAN_INTERVAL_SECONDS", "60")
     monkeypatch.setenv("STATE_FILE", "tmp/state.json")
 
     settings = Settings.from_env(dotenv=None)
     assert settings.sandbox_id == "sbx-x"
-    assert settings.tool_error_rate_threshold == 0.08
     assert settings.scan_align_to_hour is False
     assert settings.scan_interval_seconds == 60
     assert str(settings.state_file).endswith("state.json")

@@ -294,6 +294,132 @@ class AgentClient:
                     return [item for item in value if isinstance(item, dict)]
         return []
 
+    async def list_sessions_paged(
+        self,
+        *,
+        since_ms: int,
+        page_size: int | None = None,
+        max_pages: int = 100,
+    ) -> list[dict[str, Any]]:
+        """分页拉取 ``since_ms`` 之后的全部会话，覆盖完整扫描窗口。
+
+        core 的普通 ``/session`` 只支持 ``start``（time.updated 下界）+ ``limit``
+        降序，无法向前翻页；``/experimental/session`` 额外支持 ``cursor``
+        （time.updated < cursor），并用响应头 ``x-next-cursor`` 返回下一页游标。
+        因此这里走 experimental 路由做游标分页：
+
+        * 第一页 ``start=since_ms``，后续页只带 ``cursor``；
+        * 按 session id 去重（同一 updated 边界可能重复）；
+        * 无 ``x-next-cursor`` 或页空即结束；``max_pages`` 防异常游标死循环。
+
+        experimental 路由不可用时回退到普通 ``/session`` 单页，并告警可能漏扫。
+        """
+        size = max(1, page_size or self._settings.agent_list_limit)
+        collected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        cursor: int | None = None
+        fallback = False
+
+        for _ in range(max(1, max_pages)):
+            params: dict[str, str] = {"limit": str(size)}
+            if cursor is None:
+                params["start"] = str(int(since_ms))
+            else:
+                params["cursor"] = str(int(cursor))
+            if self._settings.agent_directory:
+                params["directory"] = self._settings.agent_directory
+
+            try:
+                response = await self._request_raw("GET", "/experimental/session", params=params)
+            except AgentApiError as exc:
+                if "experimental/session" in str(exc) and exc.status_code in (404, 405, 501):
+                    fallback = True
+                    break
+                raise
+
+            page = self._extract_list(response.json() if response.content else None)
+            if not page:
+                break
+            for item in page:
+                session_id = str(item.get("id") or "")
+                if session_id and session_id in seen:
+                    continue
+                if session_id:
+                    seen.add(session_id)
+                collected.append(item)
+
+            next_cursor = response.headers.get("x-next-cursor")
+            try:
+                cursor = int(next_cursor) if next_cursor is not None else None
+            except ValueError:
+                cursor = None
+            if cursor is None:
+                break
+
+        if fallback:
+            logger.warning(
+                "experimental 分页接口不可用，回退到 /session 单页拉取（窗口可能未覆盖完整）"
+            )
+            return await self.list_sessions(since_ms=since_ms, limit=size)
+        return collected
+
+    async def _request_raw(self, method: str, path: str, *, params: dict[str, str] | None = None) -> Any:
+        """与 :meth:`_request` 同语义，但保留原始响应（读取分页响应头）。"""
+        if self._client is None:
+            await self.start()
+        assert self._client is not None
+
+        attempts = max(1, self._settings.agent_retries)
+        attempt = 1
+        auth_retried = False
+        while True:
+            headers = await self._auth_headers()
+            try:
+                response = await self._client.request(method, path, params=params, headers=headers or None)
+            except httpx.HTTPError as exc:
+                if attempt < attempts:
+                    attempt += 1
+                    await asyncio.sleep(min(2**attempt * 0.2, 3.0))
+                    continue
+                raise AgentApiError(
+                    f"请求 agent 失败: {exc}", url=str(exc.request.url) if exc.request else None
+                ) from exc
+
+            if response.status_code == 401 and self._can_refresh_auth and not auth_retried:
+                auth_retried = True
+                try:
+                    await self._auth_headers(force_refresh=True)
+                except AgentApiError:
+                    pass
+                continue
+
+            if response.status_code < 400:
+                return response
+
+            body = response.text[:500]
+            error = AgentApiError(
+                f"agent 接口 {method} {path} 返回 {response.status_code}: {body}",
+                status_code=response.status_code,
+                url=str(response.url),
+                body=body,
+            )
+            if response.status_code in _RETRYABLE_STATUS and attempt < attempts:
+                attempt += 1
+                await asyncio.sleep(min(2**attempt * 0.2, 3.0))
+                continue
+            raise error
+
+    @staticmethod
+    def _extract_list(data: Any) -> list[dict[str, Any]]:
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        if isinstance(data, dict):
+            for key in ("sessions", "items", "data"):
+                value = data.get(key)
+                if isinstance(value, list):
+                    return [item for item in value if isinstance(item, dict)]
+        return []
+
     async def session_status(self) -> tuple[dict[str, dict[str, Any]], bool]:
         """返回 (非 idle 的会话状态映射, 是否查询成功)。
 

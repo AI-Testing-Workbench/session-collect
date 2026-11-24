@@ -46,17 +46,17 @@ $env:DB_TYPE="mysql"; python -m app.main
 
 ## 1. 接口一览
 
-| 方法   | 路径                                        | 说明                                                                                                                                                               |
-| ------ | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| GET    | `/`                                       | 前端规则配置页面（添加 /**编辑** / **启用·停用** / 删除）                                                                                             |
-| GET    | `/health`                                 | 健康检查（含 TDSQL 状态；不可用时`status=degraded`）                                                                                                             |
-| POST   | `/api/v1/rules`                           | **添加采集规则**（name 唯一、正则/阈值校验，重复返回 409）                                                                                                   |
-| GET    | `/api/v1/rules?enabledOnly=true`          | **读取采集规则**                                                                                                                                             |
-| PUT    | `/api/v1/rules/{id}`                      | **编辑采集规则**（部分更新：名称/类别/正则/级别/说明/`enabled` 启停；改类别时按生效值交叉校验 pattern，重名 409）                                          |
-| DELETE | `/api/v1/rules/{id}`                      | **按 id 删除采集规则**                                                                                                                                       |
-| DELETE | `/api/v1/rules?name=xxx`                  | **按 name 删除采集规则**                                                                                                                                     |
-| POST   | `/api/v1/collections`                     | 采集数据写入（供 session-collection 调用，单条/批量均支持）                                                                                                        |
-| GET    | `/api/v1/collections?startTime=&endTime=` | **按时间段查询采集数据**（毫秒时间戳或 `YYYY-MM-DD[ HH:MM:SS]`，另支持 `sandboxId`/`status`/`sessionId`/`limit`/`offset`；不传时间默认最近 24h） |
+| 方法   | 路径                                        | 说明                                                                                                                                                              |
+| ------ | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/`                                       | 前端规则配置页面（添加 /**编辑** / **启用·停用** / 删除）                                                                                            |
+| GET    | `/health`                                 | 健康检查（含 TDSQL 状态；不可用时`status=degraded`）                                                                                                            |
+| POST   | `/api/v1/rules`                           | **添加采集规则**（name 唯一、正则/阈值校验，重复返回 409）                                                                                                  |
+| GET    | `/api/v1/rules?enabledOnly=true`          | **读取采集规则**                                                                                                                                            |
+| PUT    | `/api/v1/rules/{id}`                      | **编辑采集规则**（部分更新：名称/类别/正则/级别/说明/`enabled` 启停；改类别时按生效值交叉校验 pattern，重名 409）                                         |
+| DELETE | `/api/v1/rules/{id}`                      | **按 id 删除采集规则**                                                                                                                                      |
+| DELETE | `/api/v1/rules?name=xxx`                  | **按 name 删除采集规则**                                                                                                                                    |
+| POST   | `/api/v1/collections`                     | 采集数据写入（供 session-collection 调用，批量写入）                                                                                                              |
+| GET    | `/api/v1/collections?startTime=&endTime=` | **按时间段查询采集数据**（毫秒时间戳或 `YYYY-MM-DD[ HH:MM:SS]`，另支持 `sandboxId`/`state`/`sessionId`/`limit`/`offset`；不传时间默认最近 24h） |
 
 写入方鉴权（可选）：配置 `INGEST_TOKEN` 后，`POST /api/v1/collections` 需带
 `Authorization: Bearer <token>`。
@@ -66,18 +66,18 @@ $env:DB_TYPE="mysql"; python -m app.main
 ```sql
 -- 库：evaluation_collect
 rule (
-  id BIGINT PK AI, name VARCHAR(128) UNIQUE, category VARCHAR(16),   -- abnormal/success/threshold
+  id BIGINT PK AI, name VARCHAR(128) UNIQUE, category VARCHAR(16),   -- state/abnormal/success/threshold
   pattern TEXT, severity VARCHAR(16), description VARCHAR(512),
   enabled TINYINT(1), created_at DATETIME, updated_at DATETIME
 )
 session_collection (
   id BIGINT PK AI, scan_id VARCHAR(64), sandbox_id VARCHAR(128), session_id VARCHAR(128),
-  title VARCHAR(512), status VARCHAR(32), match_types VARCHAR(128),
+  title VARCHAR(512), state VARCHAR(32), match_types VARCHAR(128),
   tool_calls INT, tool_errors INT, tool_error_rate DOUBLE,
-  error_count INT, retry_count INT, session_updated_at BIGINT,
-  detail JSON, collected_at DATETIME,
+  error_count INT, retry_count INT, metric_hits TEXT, state_hits TEXT,
+  collected_at DATETIME,
   UNIQUE KEY (sandbox_id, session_id),      -- 重复写入走 upsert 更新
-  KEY (collected_at), KEY (status)
+  KEY (collected_at), KEY (state)
 )
 ```
 
@@ -93,23 +93,28 @@ python -m app.main --db-type mysql   # 本地测试直接指定 MySQL 8.0
 
 * 默认自动建库建表（`TDSQL_AUTO_CREATE` / `MYSQL_AUTO_CREATE`，均可关）；
 * **默认规则自动落库**：建表成功后，会把以下三条默认规则幂等写入 `rule` 表
-  （按 `name` 查重，已存在的不会被覆盖；用户删除后重启会补回被删的那条）：| name               | category  | pattern                                                                      | 说明                                                                             |
-  | ------------------ | --------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-  | 异常数据           | abnormal  | Traceback /`XxxError:` / 非零退出码 / 权限 / 超时 / 网络等异常特征合并正则 | 对应采集侧「异常数据」条件，正则合并自 session-collection 内置`ABNORMAL_RULES` |
-  | 正常执行完成的数据 | success   | tests passed / BUILD SUCCESS / completed successfully 等成功标记合并正则     | 对应「正常执行完成」的文本证据（结构化判定在采集侧）                             |
-  | 工具错误率≥5%     | threshold | `tool_error_rate>=0.05`                                                    | 采集侧解析后覆盖本地`TOOL_ERROR_RATE_THRESHOLD`                                |
+  （按 `name` 查重，已存在的不会被覆盖；用户删除后重启会补回被删的那条）。
+  判定依据来自 testagent-core / testagent-kilo 的真实状态语义，不是正则文本：
+
+  | name               | category  | pattern                   | 说明                                                            |
+  | ------------------ | --------- | ------------------------- | --------------------------------------------------------------- |
+  | 异常数据           | state     | `error`                 | core IdleReason=error（assistant error 非 MessageAbortedError） |
+  | 正常执行完成的数据 | state     | `completed`             | core IdleReason=completed（assistant 均正常收尾、无 error）     |
+  | 工具错误率≥5%     | threshold | `tool_error_rate>=0.05` | 口径同 kilo：error tool 数 / 全部 tool 数                       |
+
+  `state` 类别还可配置 `user_abort`（用户中断）/ `unfinished`（未 idle）/ `empty`，
+  默认不采集中断与未完成任务。
 * TDSQL 连不上时服务仍会启动（`/health` 显示 degraded），规则/采集接口返回 `503`
   并提示原因——不会静默丢数据。
 
 ## 4. session-collection 对接（环境变量）
 
-| 变量                                              | 默认                      | 说明                                                                                           |
-| ------------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------- |
-| `MANAGER_ENABLED`                               | `true`                  | 关闭后规则用内置、数据不回写                                                                   |
-| `MANAGER_BASE_URL`                              | `http://127.0.0.1:8090` | 本服务地址                                                                                     |
-| `MANAGER_TIMEOUT_SECONDS` / `MANAGER_RETRIES` | `10` / `3`            | 超时与重试                                                                                     |
-| `MANAGER_INGEST_TOKEN`                          | 空                        | 与`INGEST_TOKEN` 对应                                                                        |
-| `RULES_SOURCE`                                  | `manager`               | `manager`=接口读取（失败/为空回退内置）；`builtin`=仅内置；`merged`=合并（同名内置优先） |
+| 变量                                              | 默认                      | 说明                         |
+| ------------------------------------------------- | ------------------------- | ---------------------------- |
+| `MANAGER_ENABLED`                               | `true`                  | 关闭后不拉取规则、数据不回写 |
+| `MANAGER_BASE_URL`                              | `http://127.0.0.1:8090` | 本服务地址                   |
+| `MANAGER_TIMEOUT_SECONDS` / `MANAGER_RETRIES` | `10` / `3`            | 超时与重试                   |
+| `MANAGER_INGEST_TOKEN`                          | 空                        | 与`INGEST_TOKEN` 对应      |
 
 ## 5. 测试与联调
 

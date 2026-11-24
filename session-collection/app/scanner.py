@@ -1,14 +1,21 @@
 """扫描编排：拉取会话 → 分析 → 去重 → 回调上报。
 
+命中判定由三类采集规则驱动，任一命中即采集入库：
+
+* 状态规则（``state``）：会话终结状态严格按 testagent-core / testagent-kilo 的
+  IdleReason 语义判定（completed / user_abort / error / unfinished），不靠正则文本；
+* 正则规则（``abnormal`` / ``success``）：文本证据匹配；
+* 数据规则（``threshold``）：结构化指标按固定数据规范比较（如工具错误率≥5%）。
+
 一次扫描的完整流程：
 
 1. 用状态水位线（上次成功扫描完成时间 − 重叠窗口，首次为 ``lookback`` 小时）算出
    ``window_start``；开启 ``scan_same_day_only`` 时下界再钳到**当天本地 00:00**；
-2. ``GET /session?start=window_start`` 拉取该时间窗内更新过的会话；
-3. ``GET /session/status`` 过滤掉仍在 busy/retry 的会话（未完成）；
-4. 并发 ``GET /session/{id}/export`` 拉取消息并分析；
-5. 按三个条件筛出命中项，按状态签名去重；
-6. 组装 ``{sandboxId, sessionIds, sessions...}`` 并 POST 到回调地址；
+2. 从 session-manager 读取启用的状态规则、正则规则与数据规则；没有规则就不命中；
+3. ``GET /session?start=window_start`` 拉取该时间窗内更新过的会话；
+4. ``GET /session/status`` 仅过滤仍在 busy/retry 的会话（未完成数据的安全门，不是命中判定）；
+5. 并发 ``GET /session/{id}/export`` 拉取消息，对全量候选会话按三类规则分析；
+6. 按规则命中签名去重，组装 ``{sandboxId, sessionIds, sessions...}`` 并 POST 到回调地址；
 7. 上报成功后写入水位线与已上报记录（失败则保留窗口，下一轮重试）。
 """
 
@@ -25,9 +32,11 @@ from typing import Any
 from .agent_client import AgentApiError, AgentClient
 from .analyzer import analyze_session
 from .config import SANDBOX_ID_ENV_KEYS, Settings
-from .manager_client import ManagerApiError, ManagerClient
+from .manager_client import FetchedRules, ManagerClient
+from .metric_rules import MetricRule
 from .models import ScanResult, SendResult, SessionAnalysis
-from .patterns import ABNORMAL_RULES, SUCCESS_RULES, PatternRule
+from .patterns import PatternRule
+from .session_state import StateRule
 from .process_auth import find_sandbox_id
 from .reporter import CallbackReporter, build_payload
 from .state import StateStore
@@ -36,6 +45,21 @@ from .timeutil import local_day_start_ms
 logger = logging.getLogger(__name__)
 
 HISTORY_LIMIT = 20
+
+
+def _aggregate_send(previous: SendResult | None, current: SendResult) -> SendResult:
+    """聚合同一字段的多批上报结果：全成功才 ok，累计 attempts，保留首个错误。"""
+    if previous is None:
+        return current
+    return SendResult(
+        ok=previous.ok and current.ok,
+        skipped=previous.skipped and current.skipped,
+        dry_run=previous.dry_run or current.dry_run,
+        status_code=current.status_code if current.status_code else previous.status_code,
+        attempts=previous.attempts + current.attempts,
+        error=previous.error or current.error,
+        response_body=previous.response_body or current.response_body,
+    )
 
 
 class ScanInProgressError(RuntimeError):
@@ -359,36 +383,35 @@ class Scanner:
             window_end=started_at,
         )
 
-        # 0) 采集规则：session-manager 接口读取（失败/为空回退内置）
-        abnormal_rules, success_rules, rate_threshold, rules_source, rules_count = await self._load_rules()
-        result.rules_source = rules_source
-        result.rules_count = rules_count
+        # 0) 采集规则：session-manager 接口读取；状态/正则/数据规则任一命中即采集
+        rules = await self._load_rules()
+        result.rules_count = rules.total_count
 
-        # 1) 拉会话列表
+        # 1) 分页拉全窗口内的会话（cursor 翻页，不再受单页 limit 截断）
         try:
-            sessions = await self._client.list_sessions(since_ms=window_start, limit=settings.agent_list_limit)
+            sessions = await self._client.list_sessions_paged(since_ms=window_start)
         except AgentApiError as exc:
             result.error = f"拉取会话列表失败: {exc}"
             result.finished_at = int(time.time() * 1000)
             logger.error(result.error)
             return result
 
-        if len(sessions) >= settings.agent_list_limit:
-            logger.warning(
-                "会话列表达到 limit=%s 上限，可能存在未被扫描的会话（可调大 AGENT_LIST_LIMIT）",
-                settings.agent_list_limit,
-            )
         if len(sessions) > settings.scan_max_sessions:
             logger.warning(
-                "会话数 %s 超过 SCAN_MAX_SESSIONS=%s，仅扫描最新的部分",
+                "窗口内会话数 %s 超过 SCAN_MAX_SESSIONS=%s，本轮先处理最早的 %s 条，其余下一轮继续",
                 len(sessions),
+                settings.scan_max_sessions,
                 settings.scan_max_sessions,
             )
             sessions = sessions[: settings.scan_max_sessions]
         result.sessions_listed = len(sessions)
 
-        # 2) 过滤仍在运行的会话
-        status_map, status_known = await self._client.session_status()
+        # 水位线按 updated 推进：升序处理，才能让"已处理到的最大 updated"单调前移；
+        # 超过上限时保留最早的一批，避免旧会话被永久跳过。
+        sessions.sort(key=lambda item: self._session_updated(item))
+
+        # 2) 过滤仍在运行的会话（采集安全门，不是命中判定）
+        status_map, _ = await self._client.session_status()
         candidates: list[dict[str, Any]] = []
         for item in sessions:
             session_id = str(item.get("id") or "")
@@ -404,117 +427,199 @@ class Scanner:
         analyses = await self._analyze_all(
             candidates,
             result=result,
-            abnormal_rules=abnormal_rules,
-            success_rules=success_rules,
-            tool_error_rate_threshold=rate_threshold,
+            state_rules=rules.states,
+            abnormal_rules=rules.abnormal,
+            success_rules=rules.success,
+            metric_rules=rules.metrics,
         )
 
-        # 4) 过滤 & 去重
-        matched: list[SessionAnalysis] = []
-        for analysis in analyses:
-            if not analysis.matched:
-                continue
-            if not status_known and analysis.status == "unfinished":
-                # 状态未知时，未收尾的会话可能只是还在跑，先不上报
-                logger.debug("状态未知，跳过未收尾会话 %s", analysis.session_id)
-                continue
-            matched.append(analysis)
+        # 4) 过滤 & 去重：命中由三类规则决定（状态规则为主），busy 已在步骤 2 排除
+        matched: list[SessionAnalysis] = [item for item in analyses if item.matched]
+        # analyses 已按候选会话的 updated 升序生成，matched 保持该顺序。
+        result.matched = matched
 
+        # 4a) 回调与入库各自独立判重：半成功时只补失败的一侧，不重复另一侧。
         if settings.report_only_new:
             to_report = [item for item in matched if self._state.should_report(item.session_id, item.signature)]
+            to_store = [item for item in matched if self._state.needs_store(item.session_id, item.signature)]
         else:
             to_report = list(matched)
+            to_store = list(matched)
+        # reported 表示本轮实际送出的会话（回调或入库任一需要即计入），
+        # 半成功时下一轮只重试失败侧，也会再次计入。
+        result.reported = list({item.session_id: item for item in (*to_report, *to_store)}.values())
 
-        result.matched = matched
-        result.reported = to_report
-
-        # 5) 上报
-        payload = build_payload(
-            settings=settings,
-            sessions=to_report,
-            scan_at=started_at,
-            scan_id=scan_id,
-        )
-        result.payload = payload
-
-        if not to_report:
-            logger.info("本轮无新增命中会话（命中 %s，全部已上报过）", len(matched))
+        if not to_report and not to_store:
+            logger.info("本轮无待上报/待入库会话（命中 %s，均已成功处理）", len(matched))
             result.report = None
             result.finished_at = int(time.time() * 1000)
             self._state.mark_scan(started_at=started_at, finished_at=result.finished_at, window_start=window_start)
             await self._persist_state()
             return result
 
-        result.report = await self._reporter.send(payload, dry_run=dry_run)
-
-        # 5b) 采集数据写入 session-manager（TDSQL / MySQL）
+        # 5) 按批上报回调 + 入库，逐批推进水位线；两侧成功标记独立记录。
         effective_dry_run = settings.report_dry_run if dry_run is None else dry_run
-        if self._manager.enabled and not effective_dry_run:
-            if not settings.sandbox_id.strip():
-                # sandboxId 是入库必填项：与其让接口返回 400，不如本地直接给出可诊断的错误
-                result.storage = SendResult(
-                    ok=False,
-                    error=(
-                        "sandboxId 未配置（环境变量 TESTAGENT_CLOUD_SERVICE_ID 为空），"
-                        "已跳过写入 session-manager。请设置后重启采集服务"
-                    ),
-                )
-                logger.error(
-                    "采集数据未写入 session-manager：TESTAGENT_CLOUD_SERVICE_ID 为空（本轮 %s 个会话）",
-                    len(to_report),
-                )
-            else:
-                result.storage = await self._manager.submit_sessions(
-                    to_report,
-                    scan_id=scan_id,
-                    sandbox_id=settings.sandbox_id,
-                    collected_at=started_at,
-                )
-                if not result.storage.ok:
-                    logger.error(
-                        "采集数据写入 session-manager 失败: %s%s",
-                        result.storage.error,
-                        f" | 响应体: {result.storage.response_body}" if result.storage.response_body else "",
-                    )
-        else:
-            result.storage = SendResult(ok=True, skipped=True, dry_run=True)
+        all_ok = await self._report_batches(
+            to_report=to_report,
+            to_store=to_store,
+            effective_dry_run=effective_dry_run,
+            scan_id=scan_id,
+            started_at=started_at,
+            result=result,
+        )
 
         result.finished_at = int(time.time() * 1000)
-
-        if result.report.ok and result.storage.ok:
-            reported_at = result.finished_at
-            for item in to_report:
-                self._state.mark_reported(
-                    session_id=item.session_id,
-                    signature=item.signature,
-                    match_types=list(item.match_types),
-                    reported_at=reported_at,
-                )
-            self._state.mark_scan(started_at=started_at, finished_at=reported_at, window_start=window_start)
+        if all_ok:
+            self._state.mark_scan(started_at=started_at, finished_at=result.finished_at, window_start=window_start)
         else:
-            # 上报失败不推进水位线，下一轮重新覆盖同一窗口
+            # 有失败批次：不整体重置水位线（已成功批次的 mark_progress 已逐批推进），
+            # 只记录本轮未干净完成，下一轮从已处理到的 updated 继续覆盖。
             self._state.mark_scan(started_at=started_at, finished_at=None, window_start=None)
-            logger.warning("本轮上报失败，水位线保持不变，下一轮重试")
+            logger.warning("本轮存在失败批次，水位线停在已成功处理的位置，下一轮继续重试")
 
         await self._persist_state()
         return result
+
+    def _session_updated(self, item: dict[str, Any]) -> int:
+        """提取会话 updated（毫秒）用于排序；缺失视为 0。"""
+        time_info = item.get("time")
+        if isinstance(time_info, dict):
+            raw = time_info.get("updated")
+            if isinstance(raw, (int, float)) and raw > 0:
+                return int(raw)
+        return 0
+
+    async def _report_batches(
+        self,
+        *,
+        to_report: list[SessionAnalysis],
+        to_store: list[SessionAnalysis],
+        effective_dry_run: bool,
+        scan_id: str,
+        started_at: int,
+        result: ScanResult,
+    ) -> bool:
+        """按批上报回调与入库，逐批推进水位线。
+
+        返回是否所有批次都成功。回调与入库的 ``SendResult`` 取各批聚合结果
+        （全成功才 ok=True，记录累计 attempts 与首个错误）；命中列表取并集
+        作为 ``result.reported``，payload 取各批 payload 的合并预览。
+        """
+        settings = self._settings
+        batch_size = max(1, settings.report_batch_size)
+
+        # 以会话 id 对齐回调与入库分组：两者列表顺序一致（都来自 matched 的子序列）。
+        report_batches = [to_report[i : i + batch_size] for i in range(0, len(to_report), batch_size)]
+        store_batches = [to_store[i : i + batch_size] for i in range(0, len(to_store), batch_size)]
+        batch_count = max(len(report_batches), len(store_batches))
+        result.report_batches = batch_count
+
+        all_ok = True
+        merged_payload: dict[str, Any] | None = None
+
+        for index in range(batch_count):
+            report_batch = report_batches[index] if index < len(report_batches) else []
+            store_batch = store_batches[index] if index < len(store_batches) else []
+
+            batch_ok = True
+            batch_updated = 0
+
+            # --- 回调上报 ---
+            if report_batch:
+                payload = build_payload(
+                    settings=settings,
+                    sessions=report_batch,
+                    scan_at=started_at,
+                    scan_id=scan_id,
+                )
+                merged_payload = payload if merged_payload is None else merged_payload
+                send = await self._reporter.send(payload, dry_run=effective_dry_run)
+                result.report = _aggregate_send(result.report, send)
+                if send.ok:
+                    now = int(time.time() * 1000)
+                    for item in report_batch:
+                        self._state.mark_reported(
+                            session_id=item.session_id,
+                            signature=item.signature,
+                            match_types=list(item.match_types),
+                            reported_at=now,
+                        )
+                    batch_updated = max(batch_updated, *(item.updated_at or 0 for item in report_batch))
+                else:
+                    batch_ok = False
+                    all_ok = False
+
+            # --- 写入 session-manager ---
+            if store_batch:
+                store = await self._store_batch(store_batch, effective_dry_run, scan_id, started_at)
+                result.storage = _aggregate_send(result.storage, store)
+                if store.ok:
+                    now = int(time.time() * 1000)
+                    for item in store_batch:
+                        self._state.mark_stored(
+                            session_id=item.session_id,
+                            signature=item.signature,
+                            match_types=list(item.match_types),
+                            stored_at=now,
+                        )
+                    batch_updated = max(batch_updated, *(item.updated_at or 0 for item in store_batch))
+                else:
+                    batch_ok = False
+                    all_ok = False
+
+            if batch_ok and batch_updated > 0:
+                self._state.mark_progress(processed_updated=batch_updated)
+                # 逐批落盘：中途崩溃也不丢已成功批次的进度
+                await self._persist_state()
+
+        if merged_payload is not None:
+            result.payload = merged_payload
+        return all_ok
+
+    async def _store_batch(
+        self,
+        sessions: list[SessionAnalysis],
+        effective_dry_run: bool,
+        scan_id: str,
+        started_at: int,
+    ) -> SendResult:
+        """把一批会话写入 session-manager。"""
+        settings = self._settings
+        if not self._manager.enabled or effective_dry_run:
+            return SendResult(ok=True, skipped=True, dry_run=True)
+        if not settings.sandbox_id.strip():
+            return SendResult(
+                ok=False,
+                error=(
+                    "sandboxId 未配置（环境变量 TESTAGENT_CLOUD_SERVICE_ID 为空），"
+                    "已跳过写入 session-manager。请设置后重启采集服务"
+                ),
+            )
+        store = await self._manager.submit_sessions(
+            sessions,
+            scan_id=scan_id,
+            sandbox_id=settings.sandbox_id,
+            collected_at=started_at,
+        )
+        if not store.ok:
+            logger.error(
+                "采集数据写入 session-manager 失败: %s%s",
+                store.error,
+                f" | 响应体: {store.response_body}" if store.response_body else "",
+            )
+        return store
 
     async def _analyze_all(
         self,
         candidates: list[dict[str, Any]],
         *,
         result: ScanResult,
-        abnormal_rules: tuple[PatternRule, ...] = ABNORMAL_RULES,
-        success_rules: tuple[PatternRule, ...] = SUCCESS_RULES,
-        tool_error_rate_threshold: float | None = None,
+        state_rules: tuple[StateRule, ...] = (),
+        abnormal_rules: tuple[PatternRule, ...] = (),
+        success_rules: tuple[PatternRule, ...] = (),
+        metric_rules: tuple[MetricRule, ...] = (),
     ) -> list[SessionAnalysis]:
         settings = self._settings
-        # threshold 规则（工具错误率≥阈值）来自 session-manager 时覆盖本地配置
-        effective_threshold = (
-            tool_error_rate_threshold
-            if tool_error_rate_threshold is not None
-            else settings.tool_error_rate_threshold
-        )
         semaphore = asyncio.Semaphore(settings.agent_concurrency)
         analyses: list[SessionAnalysis] = []
 
@@ -531,11 +636,11 @@ class Scanner:
                     return analyze_session(
                         archive,
                         sandbox_id=settings.sandbox_id,
-                        tool_error_rate_threshold=effective_threshold,
-                        min_tool_calls=settings.min_tool_calls,
                         text_scan_limit=settings.text_scan_limit,
+                        state_rules=state_rules,
                         abnormal_rules=abnormal_rules,
                         success_rules=success_rules,
+                        metric_rules=metric_rules,
                     )
                 except Exception as exc:  # 单条脏数据不影响整轮扫描
                     result.analyze_errors += 1
@@ -549,51 +654,24 @@ class Scanner:
         result.sessions_analyzed = len(analyses)
         return analyses
 
-    async def _load_rules(self) -> tuple[tuple[PatternRule, ...], tuple[PatternRule, ...], float | None, str, int]:
-        """按 ``RULES_SOURCE`` 读取采集规则。
+    async def _load_rules(self) -> FetchedRules:
+        """从 session-manager 读取启用的状态/正则/数据规则。
 
-        * ``builtin``：仅内置规则；
-        * ``manager``（默认）：``GET /api/v1/rules?enabledOnly=true``，拉取失败或
-          为空时回退内置；
-        * ``merged``：内置 + 远端合并（同名以内置为准）。
-
-        返回 ``(abnormal_rules, success_rules, rate_threshold, source_label, total_count)``；
-        ``rate_threshold`` 为 session-manager 下发的工具错误率阈值（threshold 规则），
-        没有则为 None（沿用本地配置）。计数不含 threshold 规则。
+        没有启用 manager、拉取失败或远端没有启用规则时返回空规则集，本轮不命中
+        任何会话；本服务不内置、不回退任何规则。
         """
 
-        settings = self._settings
-        builtin_total = len(ABNORMAL_RULES) + len(SUCCESS_RULES)
-        if settings.rules_source == "builtin" or not self._manager.enabled:
-            return ABNORMAL_RULES, SUCCESS_RULES, None, "builtin", builtin_total
-
+        if not self._manager.enabled:
+            logger.warning("session-manager 未启用（MANAGER_ENABLED=false），没有采集规则，本轮不会命中任何会话")
+            return FetchedRules()
         try:
-            remote = await self._manager.fetch_enabled_rules()
-        except (ManagerApiError, Exception) as exc:  # noqa: BLE001
-            logger.warning("从 session-manager 拉取规则失败，本轮回退内置规则: %s", exc)
-            return ABNORMAL_RULES, SUCCESS_RULES, None, "builtin(fallback)", builtin_total
-
-        remote_abnormal = remote.abnormal
-        remote_success = remote.success
-        rate_threshold = remote.tool_error_rate_threshold
-
-        if settings.rules_source == "merged":
-            merged_names = {r.name for r in (*ABNORMAL_RULES, *SUCCESS_RULES)}
-            extra = tuple(r for r in remote.pattern_rules if r.name not in merged_names)
-            abnormal = ABNORMAL_RULES + tuple(r for r in extra if r.category == "abnormal")
-            success = SUCCESS_RULES + tuple(r for r in extra if r.category == "success")
-            return abnormal, success, rate_threshold, "merged", len(abnormal) + len(success)
-
-        if not remote.pattern_rules and rate_threshold is None:
-            logger.warning("session-manager 未返回任何启用的规则，本轮回退内置规则")
-            return ABNORMAL_RULES, SUCCESS_RULES, None, "builtin(fallback)", builtin_total
-
-        # 某一类为空时保留内置兜底，避免异常判定被清空
-        abnormal = remote_abnormal or ABNORMAL_RULES
-        success = remote_success or SUCCESS_RULES
-        if rate_threshold is not None:
-            logger.info("工具错误率阈值来自 session-manager: %s（本地配置 %s）", rate_threshold, settings.tool_error_rate_threshold)
-        return abnormal, success, rate_threshold, "manager", len(abnormal) + len(success)
+            rules = await self._manager.fetch_enabled_rules()
+        except Exception as exc:  # noqa: BLE001 - 拉取失败不阻断本轮，只是没有规则
+            logger.warning("从 session-manager 拉取规则失败，本轮不命中任何会话: %s", exc)
+            return FetchedRules()
+        if not rules:
+            logger.warning("session-manager 未返回任何启用的采集规则，本轮不命中任何会话")
+        return rules
 
     async def _persist_state(self) -> None:
         try:

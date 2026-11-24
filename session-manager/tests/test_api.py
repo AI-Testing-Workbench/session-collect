@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime
 from typing import Any
@@ -121,7 +122,7 @@ class FakeDB:
                 affected += 1
         return affected
 
-    def query_collections(self, *, start, end, sandbox_id, status, session_id, limit, offset):
+    def query_collections(self, *, start, end, sandbox_id, state, session_id, limit, offset):
         if not self.available_flag:
             raise DatabaseError("TDSQL 不可用")
         rows = []
@@ -133,7 +134,7 @@ class FakeDB:
                 continue
             if sandbox_id and row.get("sandbox_id") != sandbox_id:
                 continue
-            if status and row.get("status") != status:
+            if state and row.get("state") != state:
                 continue
             if session_id and row.get("session_id") != session_id:
                 continue
@@ -149,15 +150,15 @@ class FakeDB:
             "sandboxId": row.get("sandbox_id"),
             "sessionId": row.get("session_id"),
             "title": row.get("title"),
-            "status": row.get("status"),
+            "state": row.get("state"),
             "matchTypes": (row.get("match_types") or "").split(",") if row.get("match_types") else [],
             "toolCalls": row.get("tool_calls"),
             "toolErrors": row.get("tool_errors"),
             "toolErrorRate": row.get("tool_error_rate"),
             "errorCount": row.get("error_count"),
             "retryCount": row.get("retry_count"),
-            "sessionUpdatedAt": row.get("session_updated_at"),
-            "detail": row.get("detail"),
+            "metricHits": json.loads(row["metric_hits"]) if row.get("metric_hits") else [],
+            "stateHits": json.loads(row["state_hits"]) if row.get("state_hits") else [],
             "collectedAt": row["collected_at"].isoformat(sep=" ", timespec="seconds") if row.get("collected_at") else None,
         }
 
@@ -277,6 +278,21 @@ def test_threshold_rule_validation(tmp_path):
         assert ok.status_code == 201
         assert ok.json()["rule"]["pattern"] == "tool_error_rate>=0.1"
 
+        # 其它指标 + 运算符 + 空格规范化
+        other = client.post(
+            "/api/v1/rules",
+            json={"name": "工具错误数>2", "category": "threshold", "pattern": " tool_errors > 2 "},
+        )
+        assert other.status_code == 201
+        assert other.json()["rule"]["pattern"] == "tool_errors>2"
+
+        # 未知指标 → 422
+        unknown = client.post(
+            "/api/v1/rules",
+            json={"name": "bad_metric", "category": "threshold", "pattern": "unknown_metric>=1"},
+        )
+        assert unknown.status_code == 422
+
         # 非法表达式 / 超范围阈值 → 422
         bad_fmt = client.post(
             "/api/v1/rules",
@@ -301,8 +317,9 @@ def _session_payload(session_id: str, sandbox_id: str = "sbx-001") -> dict[str, 
         "sessionId": session_id,
         "sandboxId": sandbox_id,
         "title": "测试会话",
-        "status": "completed",
-        "matchTypes": ["completed"],
+        "state": "completed",
+        "stateHits": [{"rule": "正常执行完成的数据", "state": "completed", "severity": "info"}],
+        "matchTypes": ["session_state"],
         "toolCalls": 5,
         "toolErrors": 1,
         "toolErrorRate": 0.2,
@@ -310,6 +327,16 @@ def _session_payload(session_id: str, sandbox_id: str = "sbx-001") -> dict[str, 
         "retryCount": 0,
         "updatedAt": int(time.time() * 1000) - 60_000,
         "abnormalHits": [],
+        "metricHits": [
+            {
+                "rule": "工具错误率≥5%",
+                "metric": "tool_error_rate",
+                "operator": ">=",
+                "threshold": 0.05,
+                "value": 0.2,
+                "severity": "error",
+            }
+        ],
     }
 
 
@@ -330,10 +357,13 @@ def test_ingest_and_time_range_query(tmp_path):
         assert ingested.status_code == 200
         assert ingested.json() == {"accepted": 2, "affected": 2}
 
-        # 单条兼容：顶层就是一个 session 对象
-        single = client.post("/api/v1/collections", json=_session_payload("ses_c", sandbox_id="sbx-002"))
-        assert single.status_code == 200
-        assert single.json()["accepted"] == 1
+        # 另一沙箱的一条会话
+        others = client.post(
+            "/api/v1/collections",
+            json={"sessions": [_session_payload("ses_c", sandbox_id="sbx-002")]},
+        )
+        assert others.status_code == 200
+        assert others.json()["accepted"] == 1
 
         # 缺 sandboxId → 400
         missing = client.post("/api/v1/collections", json={"sessions": [{"sessionId": "ses_x"}]})
@@ -345,7 +375,10 @@ def test_ingest_and_time_range_query(tmp_path):
         body = query.json()
         assert body["count"] == 2  # ses_a / ses_b（ses_c 不在时间窗内）
         assert {c["sessionId"] for c in body["collections"]} == {"ses_a", "ses_b"}
-        assert body["collections"][0]["detail"]["matchTypes"] == ["completed"]
+        assert body["collections"][0]["matchTypes"] == ["session_state"]
+        assert body["collections"][0]["stateHits"][0]["state"] == "completed"
+        assert body["collections"][0]["metricHits"][0]["rule"] == "工具错误率≥5%"
+        assert body["collections"][0]["metricHits"][0]["value"] == 0.2
 
         # 日期字符串 + 过滤：当天全量窗口里按沙箱过滤
         by_date = client.get(f"/api/v1/collections?startTime={now - 86_400_000}&endTime={now + 3_600_000}&sandboxId=sbx-002")
@@ -353,8 +386,8 @@ def test_ingest_and_time_range_query(tmp_path):
         assert by_date.json()["collections"][0]["sessionId"] == "ses_c"
 
         # 状态过滤
-        by_status = client.get(f"/api/v1/collections?startTime={now - 86_400_000}&endTime={now + 3_600_000}&status=completed")
-        assert by_status.json()["count"] == 3
+        by_state = client.get(f"/api/v1/collections?startTime={now - 86_400_000}&endTime={now + 3_600_000}&state=completed")
+        assert by_state.json()["count"] == 3
 
         # upsert：同一 session 再次写入是更新而不是新增
         again = client.post(

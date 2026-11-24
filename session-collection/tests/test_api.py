@@ -10,16 +10,17 @@ from fastapi.testclient import TestClient
 from app.api import create_app
 from app.agent_client import AgentClient
 from app.config import Settings
+from app.manager_client import ManagerClient
 from app.reporter import CallbackReporter
 from app.scanner import Scanner
 from app.state import StateStore
 from tests.fixtures import assistant_message, make_archive, tool_part, user_message
-from tests.test_scanner import FakeAgent, FakeCallback
+from tests.test_scanner import FakeAgent, FakeCallback, _manager_rules_handler
 
 
 def build_client(tmp_path, agent: FakeAgent, callback: FakeCallback, **overrides) -> TestClient:
     settings = Settings(
-        manager_enabled=False,
+        manager_enabled=True,
         sandbox_id="sbx-api-1",
         agent_base_url="http://agent.local",
         agent_retries=1,
@@ -35,6 +36,7 @@ def build_client(tmp_path, agent: FakeAgent, callback: FakeCallback, **overrides
         client=AgentClient(settings, transport=httpx.MockTransport(agent.handler)),
         state=StateStore(settings.state_file),
         reporter=CallbackReporter(settings, transport=httpx.MockTransport(callback.handler)),
+        manager=ManagerClient(settings, transport=httpx.MockTransport(_manager_rules_handler)),
     )
     app = create_app(settings, scanner=scanner, start_scheduler=False)
     return TestClient(app)
@@ -85,7 +87,10 @@ def _seed(agent: FakeAgent) -> int:
     now = int(time.time() * 1000)
     agent.add(
         "ses_ok",
-        make_archive(session_id="ses_ok", messages=[user_message(), assistant_message(parts=[tool_part(output="ok")])]),
+        make_archive(
+            session_id="ses_ok",
+            messages=[user_message(), assistant_message(parts=[tool_part(output="all tests passed")])],
+        ),
         updated=now - 1_000,
     )
     agent.add(
@@ -119,7 +124,7 @@ def test_health_and_scan_flow(tmp_path):
         assert body["sessionsListed"] == 2
         assert body["matchedCount"] == 2
         assert body["reportedCount"] == 2
-        assert body["matchTypeCounts"] == {"abnormal": 1, "completed": 1}
+        assert body["matchTypeCounts"] == {"session_state": 2, "abnormal": 1, "completed": 1}
 
         assert len(callback.payloads) == 1
         assert callback.payloads[0]["sandboxId"] == "sbx-api-1"
@@ -138,7 +143,7 @@ def test_health_and_scan_flow(tmp_path):
 
         effective = client.get("/api/v1/config").json()
         assert effective["sandboxId"] == "sbx-api-1"
-        assert effective["rules"]["toolErrorRateThreshold"] == 0.05
+        assert effective["rules"]["matchMode"] == "state_and_regex_and_metric_rules"
 
         # 第二轮不该重复上报
         second = client.post("/api/v1/scan", json={"sinceHours": 1}).json()
@@ -167,7 +172,7 @@ def test_sessions_completed_light_and_deep(tmp_path):
         assert deep["analyzed"] is True
         # 深度判定只保留正常收尾的会话
         assert {item["sessionId"] for item in deep["sessions"]} == {"ses_ok", "ses_err"}
-        assert all(item["status"] == "completed" for item in deep["sessions"])
+        assert all(item["state"] == "completed" for item in deep["sessions"])
 
 
 def test_scan_bad_agent_returns_error_payload(tmp_path):

@@ -29,8 +29,8 @@ def _analysis(session_id: str = "ses_1") -> SessionAnalysis:
     return SessionAnalysis(
         session_id=session_id,
         sandbox_id="sbx-123",
-        status="failed",
-        match_types=["abnormal", "tool_error_rate"],
+        state="error",
+        match_types=["abnormal", "completed"],
         tool_calls=10,
         tool_errors=2,
         tool_error_rate=0.2,
@@ -48,7 +48,7 @@ def test_build_payload_contains_sandbox_and_all_session_ids():
     assert payload["sandboxId"] == "sbx-123"
     assert payload["sessionIds"] == ["ses_1", "ses_2"]
     assert payload["count"] == 2
-    assert payload["matchTypeCounts"] == {"abnormal": 2, "tool_error_rate": 2}
+    assert payload["matchTypeCounts"] == {"abnormal": 2, "completed": 2}
     assert payload["sessions"][0]["sandboxId"] == "sbx-123"
 
 

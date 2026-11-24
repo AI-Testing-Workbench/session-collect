@@ -28,7 +28,6 @@ from .agent_client import AgentApiError
 from .analyzer import analyze_session
 from .config import Settings
 from .loopguard import install_connection_reset_filter
-from .patterns import ABNORMAL_RULES, SUCCESS_RULES
 from .scanner import ScanInProgressError, Scanner
 from .scheduler import ScanScheduler
 
@@ -80,7 +79,7 @@ def create_app(
     app = FastAPI(
         title="session-collection",
         version=__version__,
-        description="扫描 testagent 已完成 session，按规则识别异常/正常完成/工具错误率并回调上报",
+        description="扫描 testagent 会话，按正则规则与数据规则（指标条件）识别并回调上报",
         lifespan=lifespan,
     )
 
@@ -151,14 +150,12 @@ def create_app(
             analysis = analyze_session(
                 archive,
                 sandbox_id=settings.sandbox_id,
-                tool_error_rate_threshold=settings.tool_error_rate_threshold,
-                min_tool_calls=settings.min_tool_calls,
                 text_scan_limit=settings.text_scan_limit,
             )
             return analysis.to_dict()
 
         results = [item for item in await asyncio.gather(*(run(info) for info in sessions)) if item]
-        completed = [item for item in results if item["status"] == "completed"]
+        completed = [item for item in results if item["state"] == "completed"]
         return {
             "sandboxId": settings.sandbox_id,
             "analyzed": True,
@@ -218,10 +215,7 @@ def create_app(
 
     @app.get("/api/v1/config", summary="生效配置（隐去敏感项）")
     async def effective_config() -> dict[str, Any]:
-        data = settings.masked()
-        data["rules"]["abnormalPatterns"] = len(ABNORMAL_RULES)
-        data["rules"]["successPatterns"] = len(SUCCESS_RULES)
-        return data
+        return settings.masked()
 
     return app
 

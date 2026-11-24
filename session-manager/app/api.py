@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -198,9 +199,7 @@ def create_app(settings: Settings, database: Database | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         _check_ingest_token(authorization)
 
-        collected_at = None
-        if body.collectedAt:
-            collected_at = datetime.fromtimestamp(body.collectedAt / 1000)
+        collected_at = datetime.fromtimestamp(body.collectedAt / 1000) if body.collectedAt else datetime.now()
 
         rows: list[dict[str, Any]] = []
         for item in body.sessions:
@@ -216,15 +215,15 @@ def create_app(settings: Settings, database: Database | None = None) -> FastAPI:
                     "sandbox_id": sandbox_id,
                     "session_id": item.sessionId,
                     "title": item.title,
-                    "status": item.status,
+                    "state": item.state,
                     "match_types": ",".join(item.matchTypes),
                     "tool_calls": item.toolCalls,
                     "tool_errors": item.toolErrors,
                     "tool_error_rate": item.toolErrorRate,
                     "error_count": item.errorCount,
                     "retry_count": item.retryCount,
-                    "session_updated_at": item.updatedAt,
-                    "detail": item.model_dump(by_alias=True),
+                    "metric_hits": json.dumps(item.metricHits, ensure_ascii=False) if item.metricHits else None,
+                    "state_hits": json.dumps(item.stateHits, ensure_ascii=False) if item.stateHits else None,
                     "collected_at": collected_at,
                 }
             )
@@ -241,7 +240,7 @@ def create_app(settings: Settings, database: Database | None = None) -> FastAPI:
         startTime: str | None = Query(default=None, description="起始时间：毫秒时间戳或 YYYY-MM-DD[ HH:MM:SS]（含）"),
         endTime: str | None = Query(default=None, description="结束时间：毫秒时间戳或 YYYY-MM-DD[ HH:MM:SS]（不含）"),
         sandboxId: str | None = Query(default=None),
-        status: str | None = Query(default=None),
+        state: str | None = Query(default=None),
         sessionId: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=1000),
         offset: int = Query(default=0, ge=0),
@@ -258,7 +257,7 @@ def create_app(settings: Settings, database: Database | None = None) -> FastAPI:
                 start=start,
                 end=end,
                 sandbox_id=sandboxId,
-                status=status,
+                state=state,
                 session_id=sessionId,
                 limit=limit,
                 offset=offset,

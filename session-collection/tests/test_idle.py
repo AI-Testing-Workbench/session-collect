@@ -170,7 +170,9 @@ def test_window_start_untouched_when_same_day_disabled(tmp_path):
 def test_window_start_uses_watermark_within_today(tmp_path):
     now = int(time.time() * 1000)
     scanner = _scanner(tmp_path, StubClient(), scan_same_day_only=True, scan_overlap_seconds=0)
-    scanner.state.mark_scan(started_at=now - 60_000, finished_at=now - 30_000, window_start=None)
+    scanner.state.mark_scan(
+        started_at=now - 60_000, finished_at=now - 30_000, window_start=None, processed_updated=now - 30_000
+    )
 
     window = scanner._resolve_window_start(None)  # noqa: SLF001
     assert window == now - 30_000

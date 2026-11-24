@@ -10,7 +10,7 @@
       "sandboxId": "sbx-123",
       "sessionIds": ["ses_a", "ses_b"],
       "count": 2,
-      "matchTypeCounts": {"abnormal": 1, "tool_error_rate": 2},
+      "matchTypeCounts": {"abnormal": 1, "completed": 2},
       "scanId": "20261116T094800-1",
       "scanAt": 1763257680000,
       "sessions": [ { ...SessionAnalysis... } ]

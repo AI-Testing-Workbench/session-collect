@@ -77,9 +77,10 @@
           <div>
             <label>类别</label>
             <select id="category">
-              <option value="abnormal">abnormal（异常）</option>
-              <option value="success">success（成功标记）</option>
-              <option value="threshold">threshold（阈值判定）</option>
+              <option value="state">state（状态规则：core/kilo IdleReason）</option>
+              <option value="abnormal">abnormal（异常正则）</option>
+              <option value="success">success（成功正则）</option>
+              <option value="threshold">threshold（数据规则：指标条件）</option>
             </select>
           </div>
           <div>
@@ -94,7 +95,7 @@
 
         <label id="patternLabel">正则表达式</label>
         <textarea id="pattern" placeholder="Traceback (most recent call last)" required></textarea>
-        <div id="patternHint" class="sub" style="margin-top:4px">选择 threshold 时请填阈值表达式：tool_error_rate>=0.05</div>
+        <div id="patternHint" class="sub" style="margin-top:4px">state 填 core/kilo 的 IdleReason 状态值：completed（正常完成）/ error（执行异常）/ user_abort（用户中断）/ unfinished（未 idle）/ empty。threshold 填数据表达式：&lt;指标&gt;&lt;运算符&gt;&lt;数值&gt;，如 tool_error_rate&gt;=0.05、tool_errors&gt;2。可用指标：tool_error_rate / tool_errors / tool_calls / error_count / retry_count / duration_ms / assistant_messages / user_messages；运算符：&gt;= &gt; &lt;= &lt; == !=</div>
 
         <label>说明</label>
         <input id="description" placeholder="规则的用途说明（可选）" maxlength="512" />
@@ -273,9 +274,11 @@ $("ruleForm").addEventListener("submit", async (e) => {
 $("refresh").addEventListener("click", loadRules);
 
 $("category").addEventListener("change", () => {
-  const isThreshold = $("category").value === "threshold";
-  $("patternLabel").textContent = isThreshold ? "阈值表达式" : "正则表达式";
-  $("pattern").placeholder = isThreshold ? "tool_error_rate>=0.05" : "Traceback (most recent call last)";
+  const category = $("category").value;
+  const isThreshold = category === "threshold";
+  const isState = category === "state";
+  $("patternLabel").textContent = isState ? "状态值（IdleReason）" : (isThreshold ? "数据表达式（指标条件）" : "正则表达式");
+  $("pattern").placeholder = isState ? "completed" : (isThreshold ? "tool_error_rate>=0.05" : "Traceback (most recent call last)");
 });
 
 function showMsg(el, text, isError) {

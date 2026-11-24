@@ -12,11 +12,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-MatchType = Literal["abnormal", "completed", "tool_error_rate"]
-"""命中的条件类型：异常数据 / 正常执行完成的数据 / 工具错误率超阈值。"""
+from .session_state import SessionState
 
-SessionStatus = Literal["completed", "aborted", "failed", "unfinished", "empty"]
-"""session 执行结果：正常完成 / 用户中断 / 执行失败 / 未结束 / 无有效消息。"""
+MatchType = Literal[
+    "abnormal", "completed", "tool_error_rate", "data_metric",
+    "session_state",
+]
+"""命中的规则类型：状态规则（session_state）/ 正则规则 / 数据规则。"""
 
 
 @dataclass(slots=True)
@@ -38,6 +40,40 @@ class PatternHit:
             "field": self.field,
             "snippet": self.snippet,
             "messageId": self.message_id,
+        }
+
+
+@dataclass(slots=True)
+class StateHit:
+    """一条状态规则命中记录（core/kilo 语义的终结状态匹配）。"""
+
+    rule: str
+    state: str
+    severity: Literal["error", "warning", "info"] = "error"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"rule": self.rule, "state": self.state, "severity": self.severity}
+
+
+@dataclass(slots=True)
+class MetricHit:
+    """一条数据规则命中记录（指标条件成立）。"""
+
+    rule: str
+    metric: str
+    operator: str
+    threshold: float
+    value: float
+    severity: Literal["error", "warning", "info"] = "error"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule": self.rule,
+            "metric": self.metric,
+            "operator": self.operator,
+            "threshold": self.threshold,
+            "value": round(self.value, 6),
+            "severity": self.severity,
         }
 
 
@@ -68,7 +104,7 @@ class SessionAnalysis:
     updated_at: int | None = None
     duration_ms: int | None = None
 
-    status: SessionStatus = "empty"
+    state: SessionState = "empty"
     user_messages: int = 0
     assistant_messages: int = 0
 
@@ -82,8 +118,10 @@ class SessionAnalysis:
     retry_count: int = 0
     abnormal_signals: list[str] = field(default_factory=list)
 
+    state_hits: list[StateHit] = field(default_factory=list)
     abnormal_hits: list[PatternHit] = field(default_factory=list)
     success_hits: list[PatternHit] = field(default_factory=list)
+    metric_hits: list[MetricHit] = field(default_factory=list)
 
     match_types: list[MatchType] = field(default_factory=list)
     analyzed_at: int = field(default_factory=lambda: int(time.time() * 1000))
@@ -91,16 +129,20 @@ class SessionAnalysis:
     # ------------------------------------------------------------------ #
     @property
     def signature(self) -> str:
-        """用于去重：同一 session 内容未变则签名一致。"""
+        """用于去重：规则命中结果（规则名 + 类型）未变则签名一致。
 
+        三类规则的命中规则名都会进入签名；纯诊断字段（state / 工具统计等）
+        变化不触发重复上报。
+        """
+
+        rule_names = sorted(
+            {hit.rule for hit in (*self.state_hits, *self.abnormal_hits, *self.success_hits, *self.metric_hits)}
+        )
         return "|".join(
             [
                 str(self.updated_at or 0),
-                self.status,
-                str(self.tool_calls),
-                str(self.tool_errors),
-                str(self.error_count),
                 ",".join(sorted(self.match_types)),
+                ",".join(rule_names),
             ]
         )
 
@@ -110,7 +152,7 @@ class SessionAnalysis:
 
     def summary_text(self) -> str:
         return (
-            f"session={self.session_id} status={self.status} "
+            f"session={self.session_id} state={self.state} "
             f"tools={self.tool_calls}/{self.tool_errors}({self.tool_error_rate:.2%}) "
             f"errors={self.error_count} matches={','.join(self.match_types) or '-'}"
         )
@@ -127,7 +169,7 @@ class SessionAnalysis:
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
             "durationMs": self.duration_ms,
-            "status": self.status,
+            "state": self.state,
             "userMessages": self.user_messages,
             "assistantMessages": self.assistant_messages,
             "toolCalls": self.tool_calls,
@@ -138,8 +180,10 @@ class SessionAnalysis:
             "errorNames": self.error_names,
             "retryCount": self.retry_count,
             "abnormalSignals": self.abnormal_signals,
+            "stateHits": [hit.to_dict() for hit in self.state_hits],
             "abnormalHits": [hit.to_dict() for hit in self.abnormal_hits],
             "successHits": [hit.to_dict() for hit in self.success_hits],
+            "metricHits": [hit.to_dict() for hit in self.metric_hits],
             "matchTypes": list(self.match_types),
         }
 
@@ -189,7 +233,7 @@ class ScanResult:
     reported: list[SessionAnalysis] = field(default_factory=list)
     report: SendResult | None = None
     storage: SendResult | None = None
-    rules_source: str | None = None
+    report_batches: int = 0
     rules_count: int | None = None
     payload: dict[str, Any] | None = None
     error: str | None = None
@@ -223,7 +267,7 @@ class ScanResult:
             "matchTypeCounts": match_counts,
             "report": self.report.to_dict() if self.report else None,
             "storage": self.storage.to_dict() if self.storage else None,
-            "rulesSource": self.rules_source,
+            "reportBatches": self.report_batches,
             "rulesCount": self.rules_count,
             "error": self.error,
         }

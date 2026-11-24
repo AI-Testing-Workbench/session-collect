@@ -2,15 +2,16 @@
 
 对应 session-manager 的两个接口：
 
-* ``GET  /api/v1/rules?enabledOnly=true`` —— 拉取启用的规则，转成本项目的
-  :class:`PatternRule` 集合（非法正则的规则跳过并告警）；``threshold`` 类别的
-  规则（pattern 形如 ``tool_error_rate>=0.05``）解析成工具错误率阈值，用于
-  覆盖本地 ``TOOL_ERROR_RATE_THRESHOLD``；
+* ``GET  /api/v1/rules?enabledOnly=true`` —— 读取三类采集规则：
+  ``state`` 类别按 core/kilo 的 IdleReason 解析成 :class:`StateRule`（状态规则），
+  ``abnormal`` / ``success`` 类别转成本项目的 :class:`PatternRule`（正则证据规则），
+  ``threshold`` 类别按 ``<metric><op><value>`` 解析成 :class:`MetricRule`（数据规则）；
+  非法规则跳过并告警，三类规则任一命中即可采集；
 * ``POST /api/v1/collections`` —— 把本轮命中的 session 分析结果批量入库
   （session-manager 侧按 sandboxId + sessionId upsert）。
 
-所有失败都不抛出异常打断扫描：拉取规则失败回退内置规则，写入失败由调用方
-决定是否推进水位线。
+规则拉取失败时不回退内置规则：扫描端按"没有规则就不命中"处理。
+写入失败由调用方决定是否推进水位线。
 """
 
 from __future__ import annotations
@@ -25,32 +26,35 @@ from typing import Any
 import httpx
 
 from .config import Settings
+from .metric_rules import MetricRule, extract_rule_fields, parse_metric_rule
 from .models import SendResult, SessionAnalysis
 from .patterns import PatternRule
+from .session_state import StateRule, parse_state_rule
 
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
-# threshold 规则的 pattern 形如 tool_error_rate>=0.05（与 session-manager 侧约定一致）
-_THRESHOLD_PATTERN = re.compile(r"^tool_error_rate\s*>=\s*(\d+(?:\.\d+)?)$")
-
 
 @dataclass(slots=True)
 class FetchedRules:
-    """从 session-manager 拉取到的规则解析结果。"""
+    """从 session-manager 拉取到的采集规则解析结果（正则规则 + 数据规则）。"""
 
     abnormal: tuple[PatternRule, ...] = field(default_factory=tuple)
     success: tuple[PatternRule, ...] = field(default_factory=tuple)
-    # threshold 规则解析出的工具错误率阈值（无 threshold 规则时为 None，沿用本地配置）
-    tool_error_rate_threshold: float | None = None
+    metrics: tuple[MetricRule, ...] = field(default_factory=tuple)
+    states: tuple[StateRule, ...] = field(default_factory=tuple)
 
     @property
     def pattern_rules(self) -> tuple[PatternRule, ...]:
         return self.abnormal + self.success
 
+    @property
+    def total_count(self) -> int:
+        return len(self.states) + len(self.pattern_rules) + len(self.metrics)
+
     def __bool__(self) -> bool:
-        return bool(self.pattern_rules) or self.tool_error_rate_threshold is not None
+        return bool(self.states) or bool(self.pattern_rules) or bool(self.metrics)
 
 
 class ManagerApiError(RuntimeError):
@@ -169,7 +173,7 @@ class ManagerClient:
 
     @staticmethod
     def _parse_rules(data: Any) -> FetchedRules:
-        """把 manager 返回的规则列表解析成正则规则集 + 阈值。"""
+        """把 manager 返回的规则列表解析成正则规则集 + 数据规则集。"""
 
         items: list[Any] = []
         if isinstance(data, dict):
@@ -179,50 +183,57 @@ class ManagerClient:
 
         abnormal: list[PatternRule] = []
         success: list[PatternRule] = []
-        threshold: float | None = None
+        metrics: list[MetricRule] = []
+        states: list[StateRule] = []
 
         for item in items:
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name") or "").strip()
-            pattern = str(item.get("pattern") or "").strip()
+            name, pattern, description, severity = extract_rule_fields(item)
             if not name or not pattern:
                 continue
             category = item.get("category")
 
-            if category == "threshold":
-                match = _THRESHOLD_PATTERN.fullmatch(pattern)
-                if match is None:
-                    logger.warning("跳过非法 threshold 规则 %s: pattern=%s（应为 tool_error_rate>=阈值）", name, pattern)
+            if category == "state":
+                rule = parse_state_rule(name, pattern, description=description, severity=severity)
+                if rule is None:
+                    logger.warning("跳过非法状态规则 %s: state=%s（应为 completed/user_abort/error/unfinished/empty）", name, pattern)
                     continue
-                value = float(match.group(1))
-                if not 0 < value <= 1:
-                    logger.warning("跳过非法 threshold 规则 %s: 阈值 %s 不在 (0, 1] 区间", name, value)
-                    continue
-                threshold = value
+                states.append(rule)
                 continue
 
-            severity = item.get("severity")
+            if category == "threshold":
+                rule = parse_metric_rule(name, pattern, description=description, severity=severity)
+                if rule is None:
+                    logger.warning("跳过非法数据规则 %s: pattern=%s（应为 <metric><op><value>，如 tool_error_rate>=0.05）", name, pattern)
+                    continue
+                metrics.append(rule)
+                continue
+
+            if category not in ("abnormal", "success"):
+                logger.debug("忽略未知类别规则 %s（category=%s）", name, category)
+                continue
+
             severity = severity if severity in ("error", "warning", "info") else "error"
-            description = str(item.get("description") or "") or f"来自 session-manager 的规则 #{item.get('id')}"
             try:
                 re.compile(pattern, re.IGNORECASE | re.MULTILINE)
             except re.error as exc:
                 logger.warning("跳过非法正则规则 %s: %s", name, exc)
                 continue
-            rule = PatternRule(
+            rule_pattern = PatternRule(
                 name=name,
-                category="success" if category == "success" else "abnormal",
+                category=category,
                 regex=pattern,
                 description=description,
                 severity=severity,  # type: ignore[arg-type]
             )
-            (success if rule.category == "success" else abnormal).append(rule)
+            (success if rule_pattern.category == "success" else abnormal).append(rule_pattern)
 
         return FetchedRules(
             abnormal=tuple(abnormal),
             success=tuple(success),
-            tool_error_rate_threshold=threshold,
+            metrics=tuple(metrics),
+            states=tuple(states),
         )
 
     # ------------------------------------------------------------------ #

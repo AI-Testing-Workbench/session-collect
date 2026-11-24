@@ -43,8 +43,8 @@ RULE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS `{table}` (
     `id`          BIGINT       NOT NULL AUTO_INCREMENT,
     `name`        VARCHAR(128) NOT NULL COMMENT '规则名（唯一）',
-    `category`    VARCHAR(16)  NOT NULL DEFAULT 'abnormal' COMMENT 'abnormal=异常 / success=成功标记 / threshold=阈值判定',
-    `pattern`     TEXT         NOT NULL COMMENT '正则表达式',
+    `category`    VARCHAR(16)  NOT NULL DEFAULT 'abnormal' COMMENT 'state=状态 / abnormal=异常正则 / success=成功正则 / threshold=数据指标',
+    `pattern`     TEXT         NOT NULL COMMENT 'IdleReason 状态值 / 正则 / 数据表达式',
     `severity`    VARCHAR(16)  NOT NULL DEFAULT 'error' COMMENT 'error / warning / info',
     `description` VARCHAR(512) NULL COMMENT '规则说明',
     `enabled`     TINYINT(1)   NOT NULL DEFAULT 1,
@@ -62,20 +62,20 @@ CREATE TABLE IF NOT EXISTS `{table}` (
     `sandbox_id`         VARCHAR(128) NOT NULL COMMENT '沙箱 ID（TESTAGENT_CLOUD_SERVICE_ID）',
     `session_id`         VARCHAR(128) NOT NULL COMMENT 'session ID',
     `title`              VARCHAR(512) NULL,
-    `status`             VARCHAR(32)  NULL COMMENT 'completed/aborted/failed/unfinished/empty',
+    `state`              VARCHAR(32)  NULL COMMENT 'core/kilo IdleReason: completed/user_abort/error/unfinished/empty',
     `match_types`        VARCHAR(128) NULL COMMENT '命中的条件，逗号分隔',
     `tool_calls`         INT          NOT NULL DEFAULT 0,
     `tool_errors`        INT          NOT NULL DEFAULT 0,
     `tool_error_rate`    DOUBLE       NOT NULL DEFAULT 0,
     `error_count`        INT          NOT NULL DEFAULT 0,
     `retry_count`        INT          NOT NULL DEFAULT 0,
-    `session_updated_at` BIGINT       NULL COMMENT 'session 最后更新时间（毫秒）',
-    `detail`             JSON         NULL COMMENT '完整分析结果（原样 JSON）',
+    `metric_hits`        TEXT         NULL COMMENT '数据规则命中详情（JSON 数组）',
+    `state_hits`         TEXT         NULL COMMENT '状态规则命中详情（JSON 数组）',
     `collected_at`       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '入库时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_collection_session` (`sandbox_id`, `session_id`),
     KEY `idx_collection_time` (`collected_at`),
-    KEY `idx_collection_status` (`status`)
+    KEY `idx_collection_state` (`state`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='session 采集数据表'
 """
 
@@ -100,15 +100,15 @@ CREATE TABLE IF NOT EXISTS `{table}` (
     `sandbox_id`         VARCHAR(128) NOT NULL,
     `session_id`         VARCHAR(128) NOT NULL,
     `title`              VARCHAR(512) NULL,
-    `status`             VARCHAR(32)  NULL,
+    `state`              VARCHAR(32)  NULL,
     `match_types`        VARCHAR(128) NULL,
     `tool_calls`         INTEGER      NOT NULL DEFAULT 0,
     `tool_errors`        INTEGER      NOT NULL DEFAULT 0,
     `tool_error_rate`    REAL         NOT NULL DEFAULT 0,
     `error_count`        INTEGER      NOT NULL DEFAULT 0,
     `retry_count`        INTEGER      NOT NULL DEFAULT 0,
-    `session_updated_at` BIGINT       NULL,
-    `detail`             TEXT         NULL,
+    `metric_hits`        TEXT         NULL,
+    `state_hits`         TEXT         NULL,
     `collected_at`       DATETIME     NOT NULL DEFAULT (datetime('now','localtime')),
     UNIQUE (`sandbox_id`, `session_id`)
 )
@@ -125,7 +125,7 @@ END
 
 SQLITE_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_collection_time ON `session_collection` (`collected_at`)",
-    "CREATE INDEX IF NOT EXISTS idx_collection_status ON `session_collection` (`status`)",
+    "CREATE INDEX IF NOT EXISTS idx_collection_state ON `session_collection` (`state`)",
 )
 
 
@@ -190,56 +190,39 @@ class _SQLiteConnection:
 
 # --------------------------------------------------------------------------- #
 # 默认采集规则：服务首次启动（或规则表里还没有同名规则）时自动写入 rule 表。
-# 三条与需求一一对应：
-#   1. 异常数据 —— 异常特征正则（堆栈/异常类型/非零退出/权限/超时/网络等）；
-#   2. 正常执行完成的数据 —— 成功标记正则（结构化的"正常完成"判定在采集侧做，
-#      这里只提供文本证据正则）；
-#   3. 工具错误率≥5% —— 结构化阈值判定，pattern 固定为
-#      ``tool_error_rate>=<阈值>``（0 < 阈值 <= 1），采集侧解析后覆盖本地阈值。
-# 写入策略：按 name 幂等（INSERT 前先查重），已存在的默认规则不会被覆盖，
-# 用户可在前端修改/停用/删除后再重启服务，也不会被重新灌回。
+# 三条与需求一一对应，判定依据全部来自 testagent-core / testagent-kilo 的真实语义：
+#   1. 异常数据 —— state=error，对应 core processor.ts:871 的 IdleReason "error"
+#      （assistant error 非 MessageAbortedError）；
+#   2. 正常执行完成的数据 —— state=completed，对应 core run-state.ts:66 的默认
+#      IdleReason "completed"（assistant 均正常收尾、无 error、无 running 工具）；
+#   3. 工具错误率≥5% —— 数据规则，pattern 为 ``<指标><运算符><数值>``，口径与 kilo
+#      SessionEvaluationMetrics.ts:227-228 一致（error tool 数 / 全部 tool 数）。
+# 用户中断（user_abort）与未完成（unfinished）是独立状态，默认不采集，不混入异常。
+# 写入策略：按 name 幂等，已存在/被用户改过的规则不会被覆盖。
 # --------------------------------------------------------------------------- #
 DEFAULT_RULES: tuple[dict[str, Any], ...] = (
     {
         "name": "异常数据",
-        "category": "abnormal",
-        "pattern": (
-            r"Traceback \(most recent call last\)"
-            r"|\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b\s*:\s*\S"
-            r"|\bUnhandled (?:PromiseRejection|'error' event|exception|rejection)\b"
-            r"|\bpanic:\s|\bfatal(?: error)?\b"
-            r"|\bcommand failed\b|\bexit code\s*[:=]?\s*[1-9]\d*\b|\bnon-zero exit\b"
-            r"|\bpermission denied\b|\baccess is denied\b"
-            r"|\btimed? ?out\b|\btimeout(?:ed)?\b|\bdeadline exceeded\b"
-            r"|\bECONNREFUSED\b|\bECONNRESET\b|\bconnection refused\b|\bsocket hang up\b"
-            r"|\bout of memory\b|\bOOMKilled\b|\bheap out of memory\b"
-            r"|\bAssertionError\b|\bFAILED\b|\bModuleNotFoundError\b|\bImportError\b"
-            r"|\bNo such file or directory\b|\bcommand not found\b"
-        ),
+        "category": "state",
+        "pattern": "error",
         "severity": "error",
-        "description": "默认规则：session 文本/工具输出中出现异常证据（堆栈、异常类型、非零退出码等）",
+        "description": "默认规则：core IdleReason=error（assistant error 非 MessageAbortedError，即执行异常）",
     },
     {
         "name": "正常执行完成的数据",
-        "category": "success",
-        "pattern": (
-            r"\b\d+\s+passed\b|\ball tests passed\b|\b0 failed\b|\bPASSED\b"
-            r"|\bBUILD SUCCESS\b|\bbuild succeeded\b|\bcompiled successfully\b|\bBuild complete\b"
-            r"|\b(?:task|work|implementation) (?:is )?(?:completed|done)\b"
-            r"|\bcompleted successfully\b|\ball done\b"
-        ),
+        "category": "state",
+        "pattern": "completed",
         "severity": "info",
-        "description": "默认规则：session 中出现任务/测试/构建正常完成的标记",
+        "description": "默认规则：core IdleReason=completed（assistant 均正常收尾、无 error、无运行中工具）",
     },
     {
         "name": "工具错误率≥5%",
         "category": "threshold",
         "pattern": "tool_error_rate>=0.05",
         "severity": "error",
-        "description": "默认规则：工具调用错误率 ≥ 5%（结构化判定，pattern 为阈值表达式 tool_error_rate>=阈值）",
+        "description": "默认规则：工具错误率 ≥ 5%（口径同 kilo：state.status=error 的 tool 数 / 全部 tool 数）",
     },
 )
-
 
 class DatabaseError(RuntimeError):
     """数据库不可用或操作失败。"""
@@ -317,6 +300,7 @@ class Database:
             except Exception:
                 pass
 
+    # ------------------------------------------------------------------ #
     # ------------------------------------------------------------------ #
     def initialize(self) -> bool:
         """建库建表 + 探活。成功返回 True，失败把原因存到 ``last_error``。"""
@@ -473,16 +457,17 @@ class Database:
         existing = {row["name"] for row in rows}
         seeded = 0
         for rule in DEFAULT_RULES:
-            if rule["name"] in existing:
+            name = rule["name"]
+            if name in existing:
                 continue
             self._execute(
                 "INSERT INTO rule (name, category, pattern, severity, description, enabled) "
                 "VALUES (%s, %s, %s, %s, %s, 1)",
-                (rule["name"], rule["category"], rule["pattern"], rule["severity"], rule["description"]),
+                (name, rule["category"], rule["pattern"], rule["severity"], rule["description"]),
             )
             seeded += 1
         if seeded:
-            logger.info("默认采集规则已写入 %s 条: %s", seeded, [r["name"] for r in DEFAULT_RULES if r["name"] not in existing])
+            logger.info("默认采集规则已写入 %s 条", seeded)
         return seeded
 
     def insert_rule(
@@ -588,33 +573,34 @@ class Database:
             # SQLite 3.24+ 的 upsert 语法（excluded 引用本次插入的值）
             sql = (
                 "INSERT INTO session_collection "
-                "(scan_id, sandbox_id, session_id, title, status, match_types, tool_calls, tool_errors, "
-                " tool_error_rate, error_count, retry_count, session_updated_at, detail, collected_at) "
+                "(scan_id, sandbox_id, session_id, title, state, match_types, tool_calls, tool_errors, "
+                " tool_error_rate, error_count, retry_count, metric_hits, state_hits, collected_at) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                 "ON CONFLICT(`sandbox_id`, `session_id`) DO UPDATE SET "
-                " scan_id=excluded.scan_id, title=excluded.title, status=excluded.status, "
+                " scan_id=excluded.scan_id, title=excluded.title, state=excluded.state, "
                 " match_types=excluded.match_types, tool_calls=excluded.tool_calls, "
                 " tool_errors=excluded.tool_errors, tool_error_rate=excluded.tool_error_rate, "
                 " error_count=excluded.error_count, retry_count=excluded.retry_count, "
-                " session_updated_at=excluded.session_updated_at, detail=excluded.detail, "
+                " metric_hits=excluded.metric_hits, state_hits=excluded.state_hits, "
                 " collected_at=excluded.collected_at"
             )
         else:
             sql = (
                 "INSERT INTO session_collection "
-                "(scan_id, sandbox_id, session_id, title, status, match_types, tool_calls, tool_errors, "
-                " tool_error_rate, error_count, retry_count, session_updated_at, detail, collected_at) "
+                "(scan_id, sandbox_id, session_id, title, state, match_types, tool_calls, tool_errors, "
+                " tool_error_rate, error_count, retry_count, metric_hits, state_hits, collected_at) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                 "ON DUPLICATE KEY UPDATE "
-                " scan_id=VALUES(scan_id), title=VALUES(title), status=VALUES(status), "
+                " scan_id=VALUES(scan_id), title=VALUES(title), state=VALUES(state), "
                 " match_types=VALUES(match_types), tool_calls=VALUES(tool_calls), "
                 " tool_errors=VALUES(tool_errors), tool_error_rate=VALUES(tool_error_rate), "
                 " error_count=VALUES(error_count), retry_count=VALUES(retry_count), "
-                " session_updated_at=VALUES(session_updated_at), detail=VALUES(detail), "
+                " metric_hits=VALUES(metric_hits), state_hits=VALUES(state_hits), "
                 " collected_at=VALUES(collected_at)"
             )
         total = 0
         for row in rows:
+            collected_at = row.get("collected_at") or datetime.now()
             total += int(
                 self._execute(
                     sql,
@@ -623,16 +609,16 @@ class Database:
                         row["sandbox_id"],
                         row["session_id"],
                         row.get("title"),
-                        row.get("status"),
+                        row.get("state"),
                         row.get("match_types"),
                         row.get("tool_calls") or 0,
                         row.get("tool_errors") or 0,
                         row.get("tool_error_rate") or 0.0,
                         row.get("error_count") or 0,
                         row.get("retry_count") or 0,
-                        row.get("session_updated_at"),
-                        json.dumps(row.get("detail"), ensure_ascii=False),
-                        row.get("collected_at"),
+                        row.get("metric_hits"),
+                        row.get("state_hits"),
+                        collected_at,
                     ),
                 )
             )
@@ -644,7 +630,7 @@ class Database:
         start: datetime | None,
         end: datetime | None,
         sandbox_id: str | None,
-        status: str | None,
+        state: str | None,
         session_id: str | None,
         limit: int,
         offset: int,
@@ -660,9 +646,9 @@ class Database:
         if sandbox_id:
             where.append("sandbox_id = %s")
             params.append(sandbox_id)
-        if status:
-            where.append("status = %s")
-            params.append(status)
+        if state:
+            where.append("state = %s")
+            params.append(state)
         if session_id:
             where.append("session_id = %s")
             params.append(session_id)
@@ -705,29 +691,37 @@ def _rule_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _collection_row(row: dict[str, Any]) -> dict[str, Any]:
-    detail = row.get("detail")
-    if isinstance(detail, str):
-        try:
-            detail = json.loads(detail)
-        except ValueError:
-            detail = None
     return {
         "id": int(row["id"]),
         "scanId": row.get("scan_id"),
         "sandboxId": row.get("sandbox_id"),
         "sessionId": row.get("session_id"),
         "title": row.get("title"),
-        "status": row.get("status"),
+        "state": row.get("state"),
         "matchTypes": (row.get("match_types") or "").split(",") if row.get("match_types") else [],
         "toolCalls": row.get("tool_calls"),
         "toolErrors": row.get("tool_errors"),
         "toolErrorRate": row.get("tool_error_rate"),
         "errorCount": row.get("error_count"),
         "retryCount": row.get("retry_count"),
-        "sessionUpdatedAt": row.get("session_updated_at"),
-        "detail": detail,
+        "metricHits": _parse_hits(row.get("metric_hits")),
+        "stateHits": _parse_hits(row.get("state_hits")),
         "collectedAt": _fmt_dt(row.get("collected_at")),
     }
+
+
+def _parse_hits(raw: Any) -> list[dict[str, Any]]:
+    """把命中详情列（JSON 文本）解析回列表；非法/空值返回空列表。"""
+
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return parsed if isinstance(parsed, list) else []
 
 
 def _sqlite_params(params: tuple | dict | None) -> tuple | dict | None:

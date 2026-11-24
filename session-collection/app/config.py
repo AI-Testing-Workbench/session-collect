@@ -179,10 +179,6 @@ class Settings:
     scan_idle_retry_seconds: int = 60
     scan_idle_max_wait_seconds: int = 1800
 
-    # ---- 判定阈值 ----
-    tool_error_rate_threshold: float = 0.05
-    min_tool_calls: int = 1
-
     # ---- 回调上报 ----
     report_callback_url: str = ""
     report_callback_token: str = ""
@@ -190,6 +186,8 @@ class Settings:
     report_callback_retries: int = 3
     report_only_new: bool = True
     report_dry_run: bool = False
+    # 上报批次大小：每批独立 POST 回调与入库，逐批推进水位线
+    report_batch_size: int = 50
 
     # ---- session-manager（规则来源 + 采集数据入库）----
     manager_enabled: bool = True
@@ -197,8 +195,6 @@ class Settings:
     manager_timeout_seconds: float = 10.0
     manager_retries: int = 3
     manager_ingest_token: str = ""
-    # 规则来源：manager=接口读取（失败/为空回退内置）；builtin=仅内置；merged=内置+接口
-    rules_source: str = "manager"
 
     # ---- 状态 ----
     state_file: Path = field(default_factory=lambda: Path("data/state.json"))
@@ -244,25 +240,21 @@ class Settings:
             scan_idle_quiet_seconds=max(0, _env_int("SCAN_IDLE_QUIET_SECONDS", default=300)),
             scan_idle_retry_seconds=max(5, _env_int("SCAN_IDLE_RETRY_SECONDS", default=60)),
             scan_idle_max_wait_seconds=max(60, _env_int("SCAN_IDLE_MAX_WAIT_SECONDS", default=1800)),
-            tool_error_rate_threshold=_env_float("TOOL_ERROR_RATE_THRESHOLD", default=0.05),
-            min_tool_calls=max(1, _env_int("MIN_TOOL_CALLS", default=1)),
             report_callback_url=_env_str("REPORT_CALLBACK_URL", default="") or "",
             report_callback_token=_env_str("REPORT_CALLBACK_TOKEN", default="") or "",
             report_callback_timeout_seconds=_env_float("REPORT_CALLBACK_TIMEOUT_SECONDS", default=15.0),
             report_callback_retries=max(1, _env_int("REPORT_CALLBACK_RETRIES", default=3)),
             report_only_new=_env_bool("REPORT_ONLY_NEW", default=True),
             report_dry_run=_env_bool("REPORT_DRY_RUN", default=False),
+            report_batch_size=max(1, _env_int("REPORT_BATCH_SIZE", default=50)),
             manager_enabled=_env_bool("MANAGER_ENABLED", default=True),
             manager_base_url=_env_str("MANAGER_BASE_URL", default="http://127.0.0.1:8090")
             or "http://127.0.0.1:8090",
             manager_timeout_seconds=_env_float("MANAGER_TIMEOUT_SECONDS", default=10.0),
             manager_retries=max(1, _env_int("MANAGER_RETRIES", default=3)),
             manager_ingest_token=_env_str("MANAGER_INGEST_TOKEN", default="") or "",
-            rules_source=(_env_str("RULES_SOURCE", default="manager") or "manager").lower(),
             state_file=Path(_env_str("STATE_FILE", default="data/state.json") or "data/state.json"),
         )
-        if settings.rules_source not in ("manager", "builtin", "merged"):
-            settings.rules_source = "manager"
         return settings
 
     @property
@@ -308,20 +300,19 @@ class Settings:
                 "idleMaxWaitSeconds": self.scan_idle_max_wait_seconds,
             },
             "rules": {
-                "toolErrorRateThreshold": self.tool_error_rate_threshold,
-                "minToolCalls": self.min_tool_calls,
+                "matchMode": "state_and_regex_and_metric_rules",
             },
             "report": {
                 "callbackUrl": self.report_callback_url or "<dry-run>",
                 "tokenSet": bool(self.report_callback_token),
                 "onlyNew": self.report_only_new,
                 "dryRun": self.report_dry_run,
+                "batchSize": self.report_batch_size,
             },
             "manager": {
                 "enabled": self.manager_enabled,
                 "baseUrl": self.manager_base_url,
                 "ingestTokenSet": bool(self.manager_ingest_token),
-                "rulesSource": self.rules_source,
             },
         }
         return data

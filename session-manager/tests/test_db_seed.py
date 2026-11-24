@@ -28,16 +28,11 @@ class StubDB(Database):
 
 
 def test_default_rules_shape():
-    """三条默认规则与需求一一对应，且 threshold 表达式合法。"""
+    """三条默认规则与需求一一对应：状态规则来自 core/kilo IdleReason 语义。"""
 
     assert [r["name"] for r in DEFAULT_RULES] == ["异常数据", "正常执行完成的数据", "工具错误率≥5%"]
-    assert [r["category"] for r in DEFAULT_RULES] == ["abnormal", "success", "threshold"]
-    assert DEFAULT_RULES[2]["pattern"] == "tool_error_rate>=0.05"
-    import re
-
-    for rule in DEFAULT_RULES:
-        if rule["category"] != "threshold":
-            re.compile(rule["pattern"], re.IGNORECASE | re.MULTILINE)
+    assert [r["category"] for r in DEFAULT_RULES] == ["state", "state", "threshold"]
+    assert [r["pattern"] for r in DEFAULT_RULES] == ["error", "completed", "tool_error_rate>=0.05"]
 
 
 def test_seed_inserts_missing_rules_only():
@@ -54,7 +49,7 @@ def test_seed_is_idempotent():
     db = StubDB()
     # 表里已有全部默认规则 → 不再写入
     db.rows_by_select["SELECT name FROM rule WHERE name IN"] = [
-        {"name": r["name"]} for r in DEFAULT_RULES
+        {"name": r["name"], "category": r["category"], "pattern": r["pattern"]} for r in DEFAULT_RULES
     ]
     assert db.seed_default_rules() == 0
     assert not [sql for sql, _ in db.calls if sql.startswith("INSERT INTO rule")]
@@ -64,8 +59,8 @@ def test_seed_partial_missing():
     db = StubDB()
     # 用户删掉了「异常数据」→ 重启后只补这一条，其余不覆盖
     db.rows_by_select["SELECT name FROM rule WHERE name IN"] = [
-        {"name": "正常执行完成的数据"},
-        {"name": "工具错误率≥5%"},
+        {"name": "正常执行完成的数据", "category": "state", "pattern": "completed"},
+        {"name": "工具错误率≥5%", "category": "threshold", "pattern": "tool_error_rate>=0.05"},
     ]
     assert db.seed_default_rules() == 1
     inserts = [(sql, params) for sql, params in db.calls if sql.startswith("INSERT INTO rule")]

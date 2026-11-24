@@ -29,7 +29,8 @@ def test_sqlite_initialize_creates_db_and_tables(tmp_path):
     assert "正常执行完成的数据" in names
     assert "工具错误率≥5%" in names
     assert all(r["enabled"] for r in rules if r["name"] == "异常数据")
-    assert rules[0]["category"] == "abnormal"
+    assert rules[0]["category"] == "state"
+    assert rules[0]["pattern"] == "error"
 
 
 def test_sqlite_seed_is_idempotent(tmp_path):
@@ -90,15 +91,13 @@ def test_sqlite_upsert_and_time_query(tmp_path):
         "scan_id": "scan-1",
         "sandbox_id": "sbx-1",
         "title": "t",
-        "status": "completed",
+        "state": "completed",
         "match_types": "abnormal",
         "tool_calls": 10,
         "tool_errors": 2,
         "tool_error_rate": 0.2,
         "error_count": 1,
         "retry_count": 0,
-        "session_updated_at": 1700000000000,
-        "detail": {"hits": [{"severity": "error"}]},
     }
     row1 = {**base, "session_id": "ses_a", "collected_at": datetime.now() - timedelta(hours=2)}
     row2 = {**base, "session_id": "ses_b", "collected_at": datetime.now()}
@@ -106,17 +105,16 @@ def test_sqlite_upsert_and_time_query(tmp_path):
     assert db.upsert_collections([row1, row2]) >= 2
 
     # 同 (sandbox, session) 再写一次 → upsert 更新而非新增
-    row1b = {**row1, "status": "failed", "tool_errors": 5, "detail": {"hits": []}}
+    row1b = {**row1, "state": "error", "tool_errors": 5}
     db.upsert_collections([row1b])
 
     rows = db.query_collections(
-        start=None, end=None, sandbox_id="sbx-1", status=None, session_id=None, limit=10, offset=0
+        start=None, end=None, sandbox_id="sbx-1", state=None, session_id=None, limit=10, offset=0
     )
     assert len(rows) == 2
     by_sid = {r["sessionId"]: r for r in rows}
-    assert by_sid["ses_a"]["status"] == "failed"
+    assert by_sid["ses_a"]["state"] == "error"
     assert by_sid["ses_a"]["toolErrors"] == 5
-    assert by_sid["ses_a"]["detail"] == {"hits": []}
     assert by_sid["ses_a"]["matchTypes"] == ["abnormal"]
     assert by_sid["ses_a"]["collectedAt"]
 
@@ -125,18 +123,18 @@ def test_sqlite_upsert_and_time_query(tmp_path):
         start=datetime.now() - timedelta(hours=1),
         end=None,
         sandbox_id=None,
-        status=None,
+        state=None,
         session_id=None,
         limit=10,
         offset=0,
     )
     assert [r["sessionId"] for r in recent] == ["ses_b"]
 
-    # status 过滤
-    failed = db.query_collections(
-        start=None, end=None, sandbox_id=None, status="failed", session_id=None, limit=10, offset=0
+    # state 过滤
+    errored = db.query_collections(
+        start=None, end=None, sandbox_id=None, state="error", session_id=None, limit=10, offset=0
     )
-    assert [r["sessionId"] for r in failed] == ["ses_a"]
+    assert [r["sessionId"] for r in errored] == ["ses_a"]
 
 
 def test_sqlite_fallback_when_mysql_unreachable(tmp_path):

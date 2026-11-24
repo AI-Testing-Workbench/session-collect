@@ -114,17 +114,21 @@ def test_fetch_enabled_rules_converts_and_skips_invalid():
     assert "python_traceback" in names and "custom_bad_word" in names
     # 非法正则被跳过
     assert "broken_regex" not in names
-    # threshold 规则被解析成阈值，而不是正则规则
-    assert fetched.tool_error_rate_threshold == 0.05
-    assert all(r.category != "threshold" for r in fetched.pattern_rules)
+    # threshold 规则解析为数据规则，与正则规则分开存放
+    assert len(fetched.pattern_rules) == 2
+    assert [r.name for r in fetched.metrics] == ["工具错误率≥5%"]
+    assert fetched.metrics[0].metric == "tool_error_rate"
+    assert fetched.metrics[0].value == 0.05
+    assert fetched.total_count == 3
     assert manager.rule_requests == 1
 
 
-def test_fetch_enabled_rules_invalid_threshold_skipped():
+def test_fetch_enabled_rules_parses_threshold_metrics():
     manager = FakeManager(rules=[
         {"id": 1, "name": "bad_fmt", "category": "threshold", "pattern": "rate>0.5", "enabled": True},
         {"id": 2, "name": "bad_range", "category": "threshold", "pattern": "tool_error_rate>=1.5", "enabled": True},
         {"id": 3, "name": "good", "category": "threshold", "pattern": "tool_error_rate>=0.1", "enabled": True},
+        {"id": 4, "name": "err_count", "category": "threshold", "pattern": "error_count >= 2", "enabled": True},
     ])
 
     async def scenario():
@@ -132,16 +136,19 @@ def test_fetch_enabled_rules_invalid_threshold_skipped():
             return await client.fetch_enabled_rules()
 
     fetched = asyncio.run(scenario())
-    # 非法的两条被跳过，只有合法阈值生效
-    assert fetched.tool_error_rate_threshold == 0.1
+    # 非法格式/越界指标被跳过，合法的两条解析成数据规则
     assert not fetched.pattern_rules
+    assert [r.name for r in fetched.metrics] == ["good", "err_count"]
+    assert fetched.metrics[0].value == 0.1
+    assert fetched.metrics[1].metric == "error_count"
+    assert fetched.metrics[1].op == ">="
 
 
 def test_submit_sessions_payload_shape():
     manager = FakeManager()
     from app.models import SessionAnalysis
 
-    analysis = SessionAnalysis(session_id="ses_1", sandbox_id="sbx-cloud-001", status="completed")
+    analysis = SessionAnalysis(session_id="ses_1", sandbox_id="sbx-cloud-001", state="completed")
 
     async def scenario():
         async with ManagerClient(_settings(Path("/tmp")), transport=httpx.MockTransport(manager.handler)) as client:
@@ -188,9 +195,8 @@ def test_scanner_uses_manager_rules_and_stores_results(tmp_path):
 
     result = asyncio.run(scenario())
 
-    assert result.rules_source == "manager"
-    # 2 条 manager 异常规则 + success 类别为空回退 3 条内置
-    assert result.rules_count == 5
+    # manager 下发 2 条合法正则 + 1 条数据规则；非法正则被忽略
+    assert result.rules_count == 3
     assert len(result.matched) == 1
     assert [h.rule for h in result.matched[0].abnormal_hits] == ["custom_bad_word"]
     assert result.storage is not None and result.storage.ok
@@ -201,14 +207,13 @@ def test_scanner_uses_manager_rules_and_stores_results(tmp_path):
     assert len(second.reported) == 0
 
 
-def test_scanner_manager_threshold_overrides_local(tmp_path):
-    """manager 下发的 threshold 规则（工具错误率阈值）覆盖本地配置。"""
+def test_scanner_threshold_rule_collects_and_stores(tmp_path):
+    """threshold 数据规则命中时，会话会被采集并入库。"""
 
     agent = FakeAgent()
     callback = FakeCallback()
     manager = FakeManager()
 
-    # 10 次工具调用 2 次失败 → 错误率 0.2：超过 manager 下发的 0.05，低于本地配置 0.9
     agent.add(
         "ses_rate",
         make_archive(
@@ -222,7 +227,6 @@ def test_scanner_manager_threshold_overrides_local(tmp_path):
     )
 
     settings = _settings(tmp_path)
-    settings.tool_error_rate_threshold = 0.9
     scanner = Scanner(
         settings,
         client=httpx_ready_agent(settings, agent),
@@ -239,11 +243,13 @@ def test_scanner_manager_threshold_overrides_local(tmp_path):
             await scanner.stop()
 
     result = asyncio.run(scenario())
-    assert result.rules_source == "manager"
+    assert result.rules_count == 3
     assert len(result.matched) == 1
     assert result.matched[0].match_types == ["tool_error_rate"]
-    assert result.matched[0].tool_error_rate == 0.2
+    assert [hit.rule for hit in result.matched[0].metric_hits] == ["工具错误率≥5%"]
+    assert result.report is not None and result.report.ok
     assert result.storage is not None and result.storage.ok
+    assert manager.submitted and manager.submitted[0]["sessions"][0]["sessionId"] == "ses_rate"
 
 
 def test_scanner_skips_submit_when_sandbox_id_missing(tmp_path):
