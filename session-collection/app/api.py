@@ -4,7 +4,7 @@
 
 * ``GET  /health``                        存活/调度状态
 * ``GET  /api/v1/sessions/completed``     查询 agent 中"已完成"的 session（可按需深度分析）
-* ``POST /api/v1/scan``                   立即触发一轮扫描（默认不真发回调，需显式 dryRun=false）
+* ``POST /api/v1/scan``                   立即触发一轮扫描（默认不真写库，需显式 dryRun=false）
 * ``GET  /api/v1/scans``                  最近的扫描记录
 * ``GET  /api/v1/scans/latest``           最近一次扫描的完整结果
 * ``GET  /api/v1/idle``                   agent 空闲期判定（无运行中会话 + 静默阈值）
@@ -38,7 +38,7 @@ class ScanRequest(BaseModel):
     """``POST /api/v1/scan`` 的请求体。"""
 
     sinceHours: float | None = Field(default=None, ge=0, le=24 * 30, description="覆盖最近多少小时；不传则用状态水位线（只扫当天时会钳到 00:00）")
-    dryRun: bool | None = Field(default=None, description="是否只组装 payload 不真发回调；不传则用配置")
+    dryRun: bool | None = Field(default=None, description="是否只分析不入库；不传则用配置")
     includeSessions: bool = Field(default=True, description="响应中是否带每个 session 的明细")
     waitForIdle: bool = Field(
         default=False,
@@ -79,7 +79,7 @@ def create_app(
     app = FastAPI(
         title="session-collection",
         version=__version__,
-        description="扫描 testagent 会话，按正则规则与数据规则（指标条件）识别并回调上报",
+        description="扫描 testagent 会话，按状态规则、正则规则与数据规则识别并写入 session-manager 数据库",
         lifespan=lifespan,
     )
 

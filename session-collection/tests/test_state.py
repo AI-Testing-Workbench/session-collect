@@ -1,4 +1,4 @@
-"""状态存储测试（去重签名 + 水位线 + 过期清理）。"""
+"""状态存储测试（入库去重签名 + 水位线 + 过期清理）。"""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import time
 from app.state import StateStore
 
 
-def test_should_report_for_new_and_changed_signature(tmp_path):
+def test_needs_store_for_new_and_changed_signature(tmp_path):
     store = StateStore(tmp_path / "state.json")
 
-    assert store.should_report("ses_1", "sig-a") is True
-    store.mark_reported(session_id="ses_1", signature="sig-a", match_types=["abnormal"])
-    assert store.should_report("ses_1", "sig-a") is False
-    assert store.should_report("ses_1", "sig-b") is True
+    assert store.needs_store("ses_1", "sig-a") is True
+    store.mark_stored(session_id="ses_1", signature="sig-a", match_types=["abnormal"])
+    assert store.needs_store("ses_1", "sig-a") is False
+    assert store.needs_store("ses_1", "sig-b") is True
 
 
 def test_watermark_uses_lookback_before_first_scan(tmp_path):
@@ -73,13 +73,13 @@ def test_watermark_not_clamped_when_later_than_day_start(tmp_path):
 def test_save_and_load_roundtrip(tmp_path):
     path = tmp_path / "nested" / "state.json"
     store = StateStore(path)
-    store.mark_reported(session_id="ses_9", signature="sig-9", match_types=["completed"])
+    store.mark_stored(session_id="ses_9", signature="sig-9", match_types=["completed"])
     store.mark_scan(started_at=1_000, finished_at=2_000, window_start=500, processed_updated=1_800)
     asyncio.run(store.save())
 
     reloaded = StateStore(path)
     asyncio.run(reloaded.load())
-    assert reloaded.should_report("ses_9", "sig-9") is False
+    assert reloaded.needs_store("ses_9", "sig-9") is False
     assert reloaded.snapshot()["lastScanFinishedAt"] == 2_000
     assert reloaded.snapshot()["lastProcessedUpdated"] == 1_800
 
@@ -92,16 +92,16 @@ def test_load_corrupted_file_falls_back_to_empty(tmp_path):
     path.write_text("{not json", encoding="utf-8")
     store = StateStore(path)
     asyncio.run(store.load())
-    assert store.reported_count() == 0
+    assert store.stored_count() == 0
 
 
 def test_prune_removes_old_entries(tmp_path):
     store = StateStore(tmp_path / "state.json")
     now = int(time.time() * 1000)
-    store.mark_reported(session_id="old", signature="s", match_types=[], reported_at=now - 40 * 24 * 3600 * 1000)
-    store.mark_reported(session_id="fresh", signature="s", match_types=[], reported_at=now)
+    store.mark_stored(session_id="old", signature="s", match_types=[], stored_at=now - 40 * 24 * 3600 * 1000)
+    store.mark_stored(session_id="fresh", signature="s", match_types=[], stored_at=now)
 
     removed = store.prune(now_ms=now, retention_days=30)
     assert removed == 1
-    assert store.should_report("old", "s") is True
-    assert store.should_report("fresh", "s") is False
+    assert store.needs_store("old", "s") is True
+    assert store.needs_store("fresh", "s") is False

@@ -1,4 +1,4 @@
-"""扫描状态存储：记录扫描水位线与已上报的 session，避免重复上报。
+"""扫描状态存储：记录扫描水位线与已入库的 session，避免重复写入。
 
 落盘为单个 JSON 文件（原子写：临时文件 + ``os.replace``），默认
 ``data/state.json``，可用 ``STATE_FILE`` 覆盖。同一进程内用 ``asyncio.Lock``
@@ -37,7 +37,6 @@ class StateStore:
             "lastScanFinishedAt": None,
             "lastProcessedUpdated": None,
             "lastWindowStart": None,
-            "reported": {},
             "stored": {},
         }
 
@@ -53,7 +52,7 @@ class StateStore:
             except (OSError, ValueError) as exc:
                 logger.warning("读取状态文件失败，使用空状态: %s", exc)
                 return
-            if isinstance(data, dict) and isinstance(data.get("reported"), dict):
+            if isinstance(data, dict) and isinstance(data.get("stored"), dict):
                 self._data = {**self._empty(), **data}
             else:
                 logger.warning("状态文件格式异常，使用空状态: %s", self._path)
@@ -124,34 +123,14 @@ class StateStore:
             self._data["lastProcessedUpdated"] = int(processed_updated)
 
     # ------------------------------------------------------------------ #
-    # 上报去重
+    # 入库去重
     # ------------------------------------------------------------------ #
-    def should_report(self, session_id: str, signature: str) -> bool:
-        entry = self._data["reported"].get(session_id)
-        if not isinstance(entry, dict):
-            return True
-        return entry.get("signature") != signature
-
-    def mark_reported(
-        self,
-        *,
-        session_id: str,
-        signature: str,
-        match_types: list[str],
-        reported_at: int | None = None,
-    ) -> None:
-        self._data["reported"][session_id] = {
-            "signature": signature,
-            "matchTypes": list(match_types),
-            "reportedAt": reported_at or int(time.time() * 1000),
-        }
-
     def needs_store(self, session_id: str, signature: str) -> bool:
         """是否需要（重新）写入 session-manager。
 
-        与 ``should_report`` 独立判断：回调成功但入库失败时，回调侧已标记、
-        入库侧仍返回 True，下一轮只补入库、不重复回调。
+        按签名判断：命中规则集合（签名）未变化的会话不重复入库。
         """
+
         entry = self._data["stored"].get(session_id)
         if not isinstance(entry, dict):
             return True
@@ -171,9 +150,6 @@ class StateStore:
             "storedAt": stored_at or int(time.time() * 1000),
         }
 
-    def reported_count(self) -> int:
-        return len(self._data["reported"])
-
     def stored_count(self) -> int:
         return len(self._data["stored"])
 
@@ -191,26 +167,20 @@ class StateStore:
             "lastScanFinishedAt": self._data.get("lastScanFinishedAt"),
             "lastProcessedUpdated": self._data.get("lastProcessedUpdated"),
             "lastWindowStart": self._data.get("lastWindowStart"),
-            "reportedCount": self.reported_count(),
             "storedCount": self.stored_count(),
         }
 
     def prune(self, *, now_ms: int | None = None, retention_days: int | None = None) -> int:
-        """清理过期的上报记录，返回删除条数。"""
+        """清理过期的入库记录，返回删除条数。"""
 
         retention = (retention_days or self._retention_days) * 24 * 3600 * 1000
         cutoff = (now_ms or int(time.time() * 1000)) - retention
-        removed = 0
-        for bucket, time_key in (
-            (self._data["reported"], "reportedAt"),
-            (self._data["stored"], "storedAt"),
-        ):
-            stale = [
-                key
-                for key, entry in bucket.items()
-                if not isinstance(entry, dict) or int(entry.get(time_key) or 0) < cutoff
-            ]
-            for key in stale:
-                bucket.pop(key, None)
-            removed += len(stale)
-        return removed
+        bucket = self._data["stored"]
+        stale = [
+            key
+            for key, entry in bucket.items()
+            if not isinstance(entry, dict) or int(entry.get("storedAt") or 0) < cutoff
+        ]
+        for key in stale:
+            bucket.pop(key, None)
+        return len(stale)

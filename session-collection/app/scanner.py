@@ -1,4 +1,4 @@
-"""扫描编排：拉取会话 → 分析 → 去重 → 回调上报。
+"""扫描编排：拉取会话 → 分析 → 去重 → 写入数据库。
 
 命中判定由三类采集规则驱动，任一命中即采集入库：
 
@@ -9,14 +9,14 @@
 
 一次扫描的完整流程：
 
-1. 用状态水位线（上次成功扫描完成时间 − 重叠窗口，首次为 ``lookback`` 小时）算出
-   ``window_start``；开启 ``scan_same_day_only`` 时下界再钳到**当天本地 00:00**；
+1. 用状态水位线（上次成功处理到的会话 updated − 重叠窗口，首次为 ``lookback`` 小时）
+   算出 ``window_start``；开启 ``scan_same_day_only`` 时下界再钳到**当天本地 00:00**；
 2. 从 session-manager 读取启用的状态规则、正则规则与数据规则；没有规则就不命中；
-3. ``GET /session?start=window_start`` 拉取该时间窗内更新过的会话；
+3. 分页拉取该时间窗内更新过的会话（cursor 翻页拉全）；
 4. ``GET /session/status`` 仅过滤仍在 busy/retry 的会话（未完成数据的安全门，不是命中判定）；
 5. 并发 ``GET /session/{id}/export`` 拉取消息，对全量候选会话按三类规则分析；
-6. 按规则命中签名去重，组装 ``{sandboxId, sessionIds, sessions...}`` 并 POST 到回调地址；
-7. 上报成功后写入水位线与已上报记录（失败则保留窗口，下一轮重试）。
+6. 按规则命中签名去重，命中会话按批写入 session-manager 数据库，逐批推进水位线；
+7. 入库成功后更新水位线与已入库记录（失败则保留窗口，下一轮重试）。
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ from .models import ScanResult, SendResult, SessionAnalysis
 from .patterns import PatternRule
 from .session_state import StateRule
 from .process_auth import find_sandbox_id
-from .reporter import CallbackReporter, build_payload
 from .state import StateStore
 from .timeutil import local_day_start_ms
 
@@ -93,13 +92,11 @@ class Scanner:
         *,
         client: AgentClient | None = None,
         state: StateStore | None = None,
-        reporter: CallbackReporter | None = None,
         manager: ManagerClient | None = None,
     ) -> None:
         self._settings = settings
         self._client = client or AgentClient(settings)
         self._state = state or StateStore(settings.state_file)
-        self._reporter = reporter or CallbackReporter(settings)
         self._manager = manager if manager is not None else ManagerClient(settings)
         self._scan_lock = asyncio.Lock()
         self._history: deque[ScanResult] = deque(maxlen=HISTORY_LIMIT)
@@ -175,7 +172,6 @@ class Scanner:
 
     async def stop(self) -> None:
         await self._client.close()
-        await self._reporter.aclose()
         await self._manager.close()
         try:
             await self._state.save()
@@ -357,13 +353,13 @@ class Scanner:
             self._last_result = result
             self._history.append(result)
             logger.info(
-                "扫描完成 scan_id=%s trigger=%s listed=%s analyzed=%s matched=%s reported=%s 耗时=%sms",
+                "扫描完成 scan_id=%s trigger=%s listed=%s analyzed=%s matched=%s submitted=%s 耗时=%sms",
                 result.scan_id,
                 result.trigger,
                 result.sessions_listed,
                 result.sessions_analyzed,
                 len(result.matched),
-                len(result.reported),
+                len(result.submitted),
                 result.duration_ms,
             )
             return result
@@ -438,29 +434,25 @@ class Scanner:
         # analyses 已按候选会话的 updated 升序生成，matched 保持该顺序。
         result.matched = matched
 
-        # 4a) 回调与入库各自独立判重：半成功时只补失败的一侧，不重复另一侧。
-        if settings.report_only_new:
-            to_report = [item for item in matched if self._state.should_report(item.session_id, item.signature)]
+        # 4a) 入库判重：签名（命中规则集合）未变化的会话不重复写库
+        if settings.store_only_new:
             to_store = [item for item in matched if self._state.needs_store(item.session_id, item.signature)]
         else:
-            to_report = list(matched)
             to_store = list(matched)
-        # reported 表示本轮实际送出的会话（回调或入库任一需要即计入），
-        # 半成功时下一轮只重试失败侧，也会再次计入。
-        result.reported = list({item.session_id: item for item in (*to_report, *to_store)}.values())
+        # submitted 表示本轮实际提交入库的会话（含失败重试轮次）
+        result.submitted = list(to_store)
 
-        if not to_report and not to_store:
-            logger.info("本轮无待上报/待入库会话（命中 %s，均已成功处理）", len(matched))
-            result.report = None
+        if not to_store:
+            logger.info("本轮无待入库会话（命中 %s，均已成功写库）", len(matched))
+            result.storage = None
             result.finished_at = int(time.time() * 1000)
             self._state.mark_scan(started_at=started_at, finished_at=result.finished_at, window_start=window_start)
             await self._persist_state()
             return result
 
-        # 5) 按批上报回调 + 入库，逐批推进水位线；两侧成功标记独立记录。
-        effective_dry_run = settings.report_dry_run if dry_run is None else dry_run
-        all_ok = await self._report_batches(
-            to_report=to_report,
+        # 5) 按批写入 session-manager，逐批推进水位线
+        effective_dry_run = settings.store_dry_run if dry_run is None else dry_run
+        all_ok = await self._store_batches(
             to_store=to_store,
             effective_dry_run=effective_dry_run,
             scan_id=scan_id,
@@ -489,91 +481,45 @@ class Scanner:
                 return int(raw)
         return 0
 
-    async def _report_batches(
+    async def _store_batches(
         self,
         *,
-        to_report: list[SessionAnalysis],
         to_store: list[SessionAnalysis],
         effective_dry_run: bool,
         scan_id: str,
         started_at: int,
         result: ScanResult,
     ) -> bool:
-        """按批上报回调与入库，逐批推进水位线。
+        """按批写入 session-manager，逐批推进水位线并落盘。
 
-        返回是否所有批次都成功。回调与入库的 ``SendResult`` 取各批聚合结果
-        （全成功才 ok=True，记录累计 attempts 与首个错误）；命中列表取并集
-        作为 ``result.reported``，payload 取各批 payload 的合并预览。
+        返回是否所有批次都成功；``result.storage`` 为各批聚合结果
+        （全成功才 ok=True，记录累计 attempts 与首个错误）。
         """
-        settings = self._settings
-        batch_size = max(1, settings.report_batch_size)
-
-        # 以会话 id 对齐回调与入库分组：两者列表顺序一致（都来自 matched 的子序列）。
-        report_batches = [to_report[i : i + batch_size] for i in range(0, len(to_report), batch_size)]
+        batch_size = max(1, self._settings.store_batch_size)
         store_batches = [to_store[i : i + batch_size] for i in range(0, len(to_store), batch_size)]
-        batch_count = max(len(report_batches), len(store_batches))
-        result.report_batches = batch_count
+        result.batches = len(store_batches)
 
         all_ok = True
-        merged_payload: dict[str, Any] | None = None
-
-        for index in range(batch_count):
-            report_batch = report_batches[index] if index < len(report_batches) else []
-            store_batch = store_batches[index] if index < len(store_batches) else []
-
-            batch_ok = True
-            batch_updated = 0
-
-            # --- 回调上报 ---
-            if report_batch:
-                payload = build_payload(
-                    settings=settings,
-                    sessions=report_batch,
-                    scan_at=started_at,
-                    scan_id=scan_id,
-                )
-                merged_payload = payload if merged_payload is None else merged_payload
-                send = await self._reporter.send(payload, dry_run=effective_dry_run)
-                result.report = _aggregate_send(result.report, send)
-                if send.ok:
-                    now = int(time.time() * 1000)
-                    for item in report_batch:
-                        self._state.mark_reported(
-                            session_id=item.session_id,
-                            signature=item.signature,
-                            match_types=list(item.match_types),
-                            reported_at=now,
-                        )
-                    batch_updated = max(batch_updated, *(item.updated_at or 0 for item in report_batch))
-                else:
-                    batch_ok = False
-                    all_ok = False
-
-            # --- 写入 session-manager ---
-            if store_batch:
-                store = await self._store_batch(store_batch, effective_dry_run, scan_id, started_at)
-                result.storage = _aggregate_send(result.storage, store)
-                if store.ok:
-                    now = int(time.time() * 1000)
-                    for item in store_batch:
-                        self._state.mark_stored(
-                            session_id=item.session_id,
-                            signature=item.signature,
-                            match_types=list(item.match_types),
-                            stored_at=now,
-                        )
-                    batch_updated = max(batch_updated, *(item.updated_at or 0 for item in store_batch))
-                else:
-                    batch_ok = False
-                    all_ok = False
-
-            if batch_ok and batch_updated > 0:
-                self._state.mark_progress(processed_updated=batch_updated)
+        for store_batch in store_batches:
+            store = await self._store_batch(store_batch, effective_dry_run, scan_id, started_at)
+            result.storage = _aggregate_send(result.storage, store)
+            if store.ok:
+                now = int(time.time() * 1000)
+                for item in store_batch:
+                    self._state.mark_stored(
+                        session_id=item.session_id,
+                        signature=item.signature,
+                        match_types=list(item.match_types),
+                        stored_at=now,
+                    )
+                batch_updated = max(item.updated_at or 0 for item in store_batch)
+                if batch_updated > 0:
+                    self._state.mark_progress(processed_updated=batch_updated)
                 # 逐批落盘：中途崩溃也不丢已成功批次的进度
                 await self._persist_state()
+            else:
+                all_ok = False
 
-        if merged_payload is not None:
-            result.payload = merged_payload
         return all_ok
 
     async def _store_batch(

@@ -15,7 +15,7 @@ from app.manager_client import ManagerClient
 from app.scanner import Scanner
 
 from tests.fixtures import assistant_message, make_archive, many_tool_parts, tool_part, user_message
-from tests.test_scanner import FakeAgent, FakeCallback
+from tests.test_scanner import FakeAgent
 
 NOW = int(time.time() * 1000)
 
@@ -92,9 +92,6 @@ def _settings(tmp_path: Path) -> Settings:
         agent_list_limit=50,
         agent_concurrency=2,
         agent_retries=1,
-        report_callback_url="http://callback.local/report",
-        report_callback_retries=1,
-        report_callback_timeout_seconds=2,
         manager_base_url="http://manager.local",
         manager_retries=1,
         manager_timeout_seconds=2,
@@ -166,7 +163,6 @@ def test_submit_sessions_payload_shape():
 
 def test_scanner_uses_manager_rules_and_stores_results(tmp_path):
     agent = FakeAgent()
-    callback = FakeCallback()
     manager = FakeManager()    # 只有内置规则能命中的输出改成 BADWORD：只有 manager 里的 custom_bad_word 能发现
     agent.add(
         "ses_mgr",
@@ -182,7 +178,6 @@ def test_scanner_uses_manager_rules_and_stores_results(tmp_path):
         settings,
         client=httpx_ready_agent(settings, agent),
         state=None,
-        reporter=httpx_ready_reporter(settings, callback),
         manager=httpx_ready_manager(settings, manager),
     )
 
@@ -200,18 +195,17 @@ def test_scanner_uses_manager_rules_and_stores_results(tmp_path):
     assert len(result.matched) == 1
     assert [h.rule for h in result.matched[0].abnormal_hits] == ["custom_bad_word"]
     assert result.storage is not None and result.storage.ok
-    assert len(result.reported) == 1
+    assert len(result.submitted) == 1
     assert manager.submitted and manager.submitted[0]["sessions"][0]["sessionId"] == "ses_mgr"
-    # 上报成功 → 水位线推进，第二轮不再上报
+    # 入库成功 → 水位线推进，第二轮不再入库
     second = asyncio.run(scenario())
-    assert len(second.reported) == 0
+    assert len(second.submitted) == 0
 
 
 def test_scanner_threshold_rule_collects_and_stores(tmp_path):
     """threshold 数据规则命中时，会话会被采集并入库。"""
 
     agent = FakeAgent()
-    callback = FakeCallback()
     manager = FakeManager()
 
     agent.add(
@@ -231,7 +225,6 @@ def test_scanner_threshold_rule_collects_and_stores(tmp_path):
         settings,
         client=httpx_ready_agent(settings, agent),
         state=None,
-        reporter=httpx_ready_reporter(settings, callback),
         manager=httpx_ready_manager(settings, manager),
     )
 
@@ -247,7 +240,6 @@ def test_scanner_threshold_rule_collects_and_stores(tmp_path):
     assert len(result.matched) == 1
     assert result.matched[0].match_types == ["tool_error_rate"]
     assert [hit.rule for hit in result.matched[0].metric_hits] == ["工具错误率≥5%"]
-    assert result.report is not None and result.report.ok
     assert result.storage is not None and result.storage.ok
     assert manager.submitted and manager.submitted[0]["sessions"][0]["sessionId"] == "ses_rate"
 
@@ -256,7 +248,6 @@ def test_scanner_skips_submit_when_sandbox_id_missing(tmp_path):
     """sandboxId 为空时不再发注定 400 的请求，而是本地给出可诊断错误。"""
 
     agent = FakeAgent()
-    callback = FakeCallback()
     manager = FakeManager()
 
     agent.add(
@@ -275,7 +266,6 @@ def test_scanner_skips_submit_when_sandbox_id_missing(tmp_path):
         settings,
         client=httpx_ready_agent(settings, agent),
         state=None,
-        reporter=httpx_ready_reporter(settings, callback),
         manager=httpx_ready_manager(settings, manager),
     )
 
@@ -295,12 +285,11 @@ def test_scanner_skips_submit_when_sandbox_id_missing(tmp_path):
     assert manager.submitted == []
     # 入库失败同样阻塞水位线
     second = asyncio.run(scenario())
-    assert len(second.reported) == 1
+    assert len(second.submitted) == 1
 
 
 def test_storage_failure_blocks_watermark(tmp_path):
     agent = FakeAgent()
-    callback = FakeCallback()
     manager = FakeManager(submit_status=503)
 
     agent.add(
@@ -316,7 +305,6 @@ def test_storage_failure_blocks_watermark(tmp_path):
     scanner = Scanner(
         settings,
         client=httpx_ready_agent(settings, agent),
-        reporter=httpx_ready_reporter(settings, callback),
         manager=httpx_ready_manager(settings, manager),
     )
 
@@ -329,23 +317,16 @@ def test_storage_failure_blocks_watermark(tmp_path):
 
     result = asyncio.run(scenario())
 
-    assert result.report is not None and result.report.ok
     assert result.storage is not None and not result.storage.ok
-    # 写入失败 → 水位线不推进，下一轮重新覆盖同一窗口并再次上报
+    # 写入失败 → 水位线不推进，下一轮重新覆盖同一窗口并再次入库
     second = asyncio.run(scenario())
-    assert len(second.reported) == 1
+    assert len(second.submitted) == 1
 
 
 def httpx_ready_agent(settings: Settings, agent: FakeAgent):
     from app.agent_client import AgentClient
 
     return AgentClient(settings, transport=httpx.MockTransport(agent.handler))
-
-
-def httpx_ready_reporter(settings: Settings, callback: FakeCallback):
-    from app.reporter import CallbackReporter
-
-    return CallbackReporter(settings, transport=httpx.MockTransport(callback.handler))
 
 
 def httpx_ready_manager(settings: Settings, manager: FakeManager):

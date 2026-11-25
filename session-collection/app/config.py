@@ -179,15 +179,11 @@ class Settings:
     scan_idle_retry_seconds: int = 60
     scan_idle_max_wait_seconds: int = 1800
 
-    # ---- 回调上报 ----
-    report_callback_url: str = ""
-    report_callback_token: str = ""
-    report_callback_timeout_seconds: float = 15.0
-    report_callback_retries: int = 3
-    report_only_new: bool = True
-    report_dry_run: bool = False
-    # 上报批次大小：每批独立 POST 回调与入库，逐批推进水位线
-    report_batch_size: int = 50
+    # ---- 入库（session-manager 采集数据写入）----
+    store_only_new: bool = True
+    store_dry_run: bool = False
+    # 入库批次大小：每批独立 POST，逐批推进水位线
+    store_batch_size: int = 50
 
     # ---- session-manager（规则来源 + 采集数据入库）----
     manager_enabled: bool = True
@@ -240,13 +236,9 @@ class Settings:
             scan_idle_quiet_seconds=max(0, _env_int("SCAN_IDLE_QUIET_SECONDS", default=300)),
             scan_idle_retry_seconds=max(5, _env_int("SCAN_IDLE_RETRY_SECONDS", default=60)),
             scan_idle_max_wait_seconds=max(60, _env_int("SCAN_IDLE_MAX_WAIT_SECONDS", default=1800)),
-            report_callback_url=_env_str("REPORT_CALLBACK_URL", default="") or "",
-            report_callback_token=_env_str("REPORT_CALLBACK_TOKEN", default="") or "",
-            report_callback_timeout_seconds=_env_float("REPORT_CALLBACK_TIMEOUT_SECONDS", default=15.0),
-            report_callback_retries=max(1, _env_int("REPORT_CALLBACK_RETRIES", default=3)),
-            report_only_new=_env_bool("REPORT_ONLY_NEW", default=True),
-            report_dry_run=_env_bool("REPORT_DRY_RUN", default=False),
-            report_batch_size=max(1, _env_int("REPORT_BATCH_SIZE", default=50)),
+            store_only_new=_env_bool("STORE_ONLY_NEW", default=True),
+            store_dry_run=_env_bool("STORE_DRY_RUN", default=False),
+            store_batch_size=max(1, _env_int("STORE_BATCH_SIZE", default=50)),
             manager_enabled=_env_bool("MANAGER_ENABLED", default=True),
             manager_base_url=_env_str("MANAGER_BASE_URL", default="http://127.0.0.1:8090")
             or "http://127.0.0.1:8090",
@@ -302,12 +294,10 @@ class Settings:
             "rules": {
                 "matchMode": "state_and_regex_and_metric_rules",
             },
-            "report": {
-                "callbackUrl": self.report_callback_url or "<dry-run>",
-                "tokenSet": bool(self.report_callback_token),
-                "onlyNew": self.report_only_new,
-                "dryRun": self.report_dry_run,
-                "batchSize": self.report_batch_size,
+            "storage": {
+                "onlyNew": self.store_only_new,
+                "dryRun": self.store_dry_run,
+                "batchSize": self.store_batch_size,
             },
             "manager": {
                 "enabled": self.manager_enabled,

@@ -55,11 +55,6 @@ else:
         "PowerShell 请用 $env:TESTAGENT_CLOUD_SERVICE_ID=\"xxx\"（每个变量一条，分号或换行分隔），"
         "或改用项目根目录 .env 文件配置"
     )
-if not settings.report_callback_url:
-    _startup_logger.warning(
-        "环境变量 REPORT_CALLBACK_URL 未设置：匹配结果只记日志、不会回调。"
-        "PowerShell 请用 $env:REPORT_CALLBACK_URL=\"http://...\"，或改用 .env 文件配置"
-    )
 
 
 def run() -> None:

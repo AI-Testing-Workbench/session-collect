@@ -38,7 +38,6 @@ def _settings(tmp_path, **overrides) -> Settings:
         agent_base_url="http://agent.test",
         agent_password="p",
         state_file=tmp_path / "state.json",
-        report_callback_url="",
     )
     for key, value in overrides.items():
         setattr(settings, key, value)

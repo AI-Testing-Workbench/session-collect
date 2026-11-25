@@ -13,13 +13,13 @@ def test_parse_dotenv_handles_comments_quotes_and_export():
         # 注释
         SANDBOX_ID=sbx-1
         export AGENT_BASE_URL="http://localhost:4096"
-        REPORT_CALLBACK_TOKEN='tok'
+        MANAGER_INGEST_TOKEN='tok'
         EMPTY=
         """
     )
     assert values["SANDBOX_ID"] == "sbx-1"
     assert values["AGENT_BASE_URL"] == "http://localhost:4096"
-    assert values["REPORT_CALLBACK_TOKEN"] == "tok"
+    assert values["MANAGER_INGEST_TOKEN"] == "tok"
     assert values["EMPTY"] == ""
 
 
@@ -92,4 +92,5 @@ def test_settings_parsing_from_env(monkeypatch):
     assert settings.scan_align_to_hour is False
     assert settings.scan_interval_seconds == 60
     assert str(settings.state_file).endswith("state.json")
-    assert settings.masked()["report"]["callbackUrl"] == "<dry-run>"
+    assert settings.masked()["storage"]["onlyNew"] is True
+    assert settings.masked()["storage"]["batchSize"] == 50

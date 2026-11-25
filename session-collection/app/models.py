@@ -230,12 +230,10 @@ class ScanResult:
     analyze_errors: int = 0
 
     matched: list[SessionAnalysis] = field(default_factory=list)
-    reported: list[SessionAnalysis] = field(default_factory=list)
-    report: SendResult | None = None
+    submitted: list[SessionAnalysis] = field(default_factory=list)
     storage: SendResult | None = None
-    report_batches: int = 0
+    batches: int = 0
     rules_count: int | None = None
-    payload: dict[str, Any] | None = None
     error: str | None = None
 
     @property
@@ -263,18 +261,17 @@ class ScanResult:
             "fetchErrors": self.fetch_errors,
             "analyzeErrors": self.analyze_errors,
             "matchedCount": len(self.matched),
-            "reportedCount": len(self.reported),
+            "submittedCount": len(self.submitted),
             "matchTypeCounts": match_counts,
-            "report": self.report.to_dict() if self.report else None,
             "storage": self.storage.to_dict() if self.storage else None,
-            "reportBatches": self.report_batches,
+            "batches": self.batches,
             "rulesCount": self.rules_count,
             "error": self.error,
         }
         if include_sessions:
             data["matched"] = [item.to_dict() for item in self.matched]
-            data["reported"] = [item.to_dict() for item in self.reported]
+            data["submitted"] = [item.to_dict() for item in self.submitted]
         else:
             data["matchedSessionIds"] = [item.session_id for item in self.matched]
-            data["reportedSessionIds"] = [item.session_id for item in self.reported]
+            data["submittedSessionIds"] = [item.session_id for item in self.submitted]
         return data
