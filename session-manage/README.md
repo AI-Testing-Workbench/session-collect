@@ -510,8 +510,8 @@ curl 'http://127.0.0.1:8091/api/v1/collections?sessionId=ses_xxx&limit=10'
 
 - 出参 `body`：直接是 like 对象（`body` 内只有下表字段，没有 `changed` / `message` / `like` 等嵌套或状态判断）。
 
-| 字段          | 类型   | 说明                 |
-| ------------- | ------ | -------------------- |
+| 字段            | 类型   | 说明                 |
+| --------------- | ------ | -------------------- |
 | `id`          | string | 32 位十六进制记录 id |
 | `userId`      | string | 用户 id              |
 | `traceId`     | string | 唯一键               |
@@ -540,7 +540,7 @@ curl 'http://127.0.0.1:8091/api/v1/collections?sessionId=ses_xxx&limit=10'
 ### 6.12 错误响应
 
 | HTTP | `returnCode` | 场景                                      |
-| ---- | ------------ | ----------------------------------------- |
+| ---- | -------------- | ----------------------------------------- |
 | 400  | `BEE0002`    | 必填缺失、字段类型/长度错误、时间格式非法 |
 | 400  | `BEE0004`    | `pattern` 无法被 `re.compile` 编译    |
 | 404  | `BEE0003`    | 规则 id / 资源不存在，或未知接口          |
@@ -568,9 +568,6 @@ cd session-manage
 python -m unittest discover -s tests -v
 ```
 
-## 9. 遗留说明
+## 9. 特别说明
 
-1. 不迁移旧版采集库的数据，新库从空开始。
-2. 管理页只在本服务提供；`session-collection` 只有接口。
-3. 规则停用后历史采集行不删除；再次命中时按最新规则集合整体覆盖。
-4. 完整方案、决策与实施计划见 [`../session2-design.md`](../session2-design.md)。
+1. 管理页只在本服务提供；`session-collection` 只有接口。

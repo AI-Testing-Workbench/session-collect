@@ -496,9 +496,7 @@ cd session-collection
 python -m unittest discover -s tests -v
 ```
 
-## 7. 遗留说明
+## 7. 特别说明
 
 1. 本服务不提供管理页，规则请到 `session-manage` 的 `http://127.0.0.1:8091/` 配置。
-2. 旧版采集服务保留，切换验证后再下线。
-3. 规则停用后历史采集行不删；再次命中时按最新规则集合整体覆盖。
-4. 完整方案、决策与实施计划见 [`../session2-design.md`](../session2-design.md)。
+2. 规则停用后历史采集行不删除；再次命中时按最新规则集合整体覆盖。
