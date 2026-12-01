@@ -1,402 +1,504 @@
+ 
+
 # session-collection
 
-定时扫描 testagent（opencode server）的 session，解析消息与工具调用，
-按**三类采集规则**判定，任一命中即采集并入库：
+定时扫描 testagent 会话、按正则规则匹配并把命中结果写入 session-manage 的采集服务。默认监听 `:8081`，**纯 Python 标准库实现，不连数据库，只发 HTTP**。
 
-| 规则类别      | 判定方式                                                            | `matchTypes`                      |
-| ------------- | ------------------------------------------------------------------- | ----------------------------------- |
-| `state`     | 状态规则：会话终结状态等于 core/kilo 的 IdleReason（见下）          | `session_state`                   |
-| `abnormal`  | 正则规则：异常特征在 assistant 文本/工具输出/错误文本中命中         | `abnormal`                        |
-| `success`   | 正则规则：成功标记在上述文本中命中                                  | `completed`                       |
-| `threshold` | 数据规则：指标按固定数据规范满足条件（如`tool_error_rate>=0.05`） | `tool_error_rate`/`data_metric` |
-| 无命中        | 不入库                                                              | `[]`                              |
+总体设计与跨服务约定见 [`../session2-design.md`](../session2-design.md)。本文件只描述 session-collection 自身的设计、启动与接口。管理侧（规则 CRUD、数据入库、查询、管理页）见 [`../session-manage/README.md`](../session-manage/README.md)。
 
-**"正常完成 / 异常"的判定依据是 testagent-core 与 testagent-kilo 两个项目的真实状态语义，
-不是正则文本**（实现在 `app/session_state.py`）：
+---
 
-- `IdleReason = completed | user_abort | error`（core `session/status.ts:10`、kilo v2 types）；
-- 会话正常跑完默认 `completed`（core `run-state.ts:66`，即 assistant 均有 `time.completed`、
-  无 error、无 pending/running 工具）——**纯代码问答也算正常完成，不要求文本里出现
-  "BUILD SUCCESS / passed"**；
-- `MessageAbortedError → user_abort`（core `processor.ts:871`，AbortedError 定义在
-  `message-v2.ts:45`），是独立状态，**不算异常**；其它 assistant error（APIError /
-  UnknownError / AuthError / OutputLengthError / StructuredOutputError /
-  ContextOverflowError，见 `message-v2.ts:455-465`）→ `error`；
-- 无 error 但消息未收尾 / 工具仍在跑 → `unfinished`（还没 idle），默认不采集；
-- 工具错误率口径 = `state.status=="error"` 的 tool part 数 / 全部 tool part 数
-  （kilo `SessionEvaluationMetrics.ts:227-228`、`ToolErrorCounter.ts:5`）。
+## 1. 定位与职责
 
-正则规则（`abnormal`/`success`）降为**文本证据规则**，仍可自定义命中；`threshold`
-按定义好的数据规范比较指标（`app/metric_rules.py` 固定字段映射与运算符，规则只提供
-"指标 + 运算符 + 阈值"）。扫描时对全量候选会话做判定，busy/retry 会话作为"未完成"
-安全门跳过。
+| 服务                   | 职责                                                          | 端口 | 依赖                            |
+| ---------------------- | ------------------------------------------------------------- | ---- | ------------------------------- |
+| `session-manage`     | 采集规则 CRUD（逻辑删除）、采集数据入库、查询接口、规则管理页 | 8091 | `pymysql`（仅此一个第三方包） |
+| `session-collection` | 定时拉规则、每小时扫会话、正则匹配、写库、补采                | 8081 | 纯标准库                        |
 
-所有规则均来自 session-manager 下发的启用规则（状态 + 正则 + 数据）；拉取失败或
-没有启用规则时本轮不命中任何会话。本服务不内置、不回退任何规则。
-session-manager 的三条默认规则即：异常数据=`state:error`、
-正常执行完成的数据=`state:completed`、工具错误率≥5%=`threshold`。
+与原服务的核心差异：
 
-命中会话按批写入 session-manager（`POST /api/v1/collections`），请求体固定携带
-**环境变量里的沙箱 ID**、`scanId` 与采集时间：
+1. **判定只靠正则**。统一为「一条正则 = 一条规则」。
+2. **一个 session 一行**。该会话命中的所有规则（id、名称、坐标）聚合成一行写入。
+3. **规则带沙箱范围**。规则 `sandboxIds` 为空 = 全局生效；非空必须包含当前沙箱 id，过滤在采集端完成。
+4. **规则热加载**。每 60 秒从 manage 拉一次，不重启生效。
+5. **按天去重文件**。已扫描会话记到当天文件，跨天自动清空（次日全量重扫，靠唯一键幂等）。
+6. **补采接口**。按指定时间区间重扫，忽略去重文件且不写去重文件。
+7. **零第三方依赖**。`http.server` 提供 HTTP 服务，`urllib.request` 发外部请求。
+
+上下游关系：
+
+```text
+    ┌────────────────────────────────────────────────────────┐
+    │ session-collection :8081                             │
+    │  rule-worker (60s)  ─▶ 内存规则快照                    │
+    │  scan-worker (定时) ─▶ 列表 → 状态过滤 → 去重 → 导出     │
+    │                        → 正则匹配 → 坐标 → 聚合 → 批量入库│
+    │  backfill (手动)    ─▶ 指定时间区间重扫，忽略/不写去重    │
+    │  data/scanned/YYYY-MM-DD.jsonl（跨天自动清理）          │
+    └───────┬───────────────────────────────┬────────────────┘
+            │ HTTP (urllib)                 │ HTTP (urllib)
+            ▼                               ▼
+   testagent core :4096              session-manage :8091
+   /experimental/session             GET  /api/v1/rules
+   /session /session/status          POST /api/v1/collections
+   /session/{id}/export
+```
+
+## 2. 目录结构
+
+```text
+session-collection/
+├── app.py              入口：HTTP 接口 + rule-worker / scan-worker 两个调度线程
+├── agent.py            agent 客户端：鉴权、会话列表游标分页、状态、导出（含老版本回退）
+├── process_auth.py     鉴权兜底：从本机 testagent 进程环境变量读取 Basic 凭据（仅 Windows）
+├── rules.py            规则拉取、编译、沙箱过滤与热加载缓存
+├── scanner.py          扫描编排、正则匹配、坐标生成、聚合、批量入库、补采
+├── state.py            按天去重文件
+├── config.py           环境变量 / .env 配置
+├── README.md
+├── data/scanned/       当日已扫描记录（运行时生成）
+└── tests/test_collection.py
+```
+
+## 3. 启动与配置
+
+### 3.1 环境变量
+
+`TESTAGENT_CLOUD_SERVICE_ID`（沙箱 id）与 `TESTAGENT_CLOUD_SERVICE_USER`（用户 id）由运行平台注入，服务启动时**直接从当前进程环境变量读取，无需手动设置**。两者必填，任一为空立即 `SystemExit`，避免写入大量空值数据；不做进程环境探测兜底，也不设默认值。
+
+本地未注入环境变量时启动会报错：
+
+```text
+TESTAGENT_CLOUD_SERVICE_ID 未配置
+TESTAGENT_CLOUD_SERVICE_USER 未配置
+```
+
+### 3.2 启动命令
+
+```bash
+cd session-collection
+python app.py
+# 默认监听 0.0.0.0:8081，启动即拉一次规则，按动态间隔定时扫描
+```
+
+启动过程：`Settings.from_env()` → 首次 `RuleCache.refresh()` → 启动 `rule-worker` / `scan-worker` 两个守护线程 → HTTP 服务。本地联调可加 `SCAN_ON_START=true` 让启动即跑一轮扫描。
+
+### 3.3 配置项
+
+读取优先级：进程环境变量 > 同目录 `.env` > 默认值。`.env` 支持 `#` 注释、`export ` 前缀和成对引号。
+
+| 变量                             | 默认                            | 说明                                                                                   |
+| -------------------------------- | ------------------------------- | -------------------------------------------------------------------------------------- |
+| `SERVICE_HOST`                 | `0.0.0.0`                     | 监听地址                                                                               |
+| `SERVICE_PORT`                 | `8081`                        | 监听端口                                                                               |
+| `LOG_LEVEL`                    | `INFO`                        | 日志级别                                                                               |
+| `TESTAGENT_CLOUD_SERVICE_ID`   | **必填**                  | 沙箱 id，为空启动失败                                                                  |
+| `TESTAGENT_CLOUD_SERVICE_USER` | **必填**                  | 用户 id，为空启动失败                                                                  |
+| `AGENT_BASE_URL`               | `http://127.0.0.1:4096`       | testagent core 地址                                                                    |
+| `AGENT_USERNAME`               | `opencode`                    | Basic 认证用户名                                                                       |
+| `AGENT_PASSWORD`               | 空                              | Basic 认证密码（可用`OPENCODE_SERVER_PASSWORD`）                                     |
+| `AGENT_TOKEN`                  | 空                              | 已编码的 Basic 凭据（可用`AGENT_AUTH_TOKEN`）                                        |
+| `AGENT_AUTH_BOOTSTRAP`         | `true`                        | 密码/令牌都空时是否尝试`/testagent/server/auth` 自举                                 |
+| `AGENT_AUTH_PROCESS_LOOKUP`    | `true`                        | 自举 401/403/404 或凭据过期时，是否从本机 testagent 进程环境变量读取密码（仅 Windows） |
+| `AGENT_AUTH_PATH`              | `/testagent/server/auth`      | 自举路径                                                                               |
+| `AGENT_DIRECTORY`              | 空                              | 附加`x-opencode-directory` / `directory` 参数                                      |
+| `AGENT_TIMEOUT_SECONDS`        | `30.0`                        | 单次请求超时                                                                           |
+| `AGENT_RETRIES`                | `3`                           | agent 请求重试次数（408/425/429/5xx）                                                  |
+| `MANAGE_BASE_URL`              | <br />`http://127.0.0.1:8091` | session-manage 地址                                                                    |
+| `MANAGE_TIMEOUT_SECONDS`       | `10.0`                        | manage 请求超时                                                                        |
+| `MANAGE_RETRIES`               | `3`                           | manage 请求重试次数（5xx 按 1s/2s/4s）                                                 |
+| `RULE_POLL_SECONDS`            | `60`                          | 规则刷新周期（最小 5）                                                                 |
+| `SCAN_INTERVAL_SECONDS`        | `3600`                        | 默认扫描周期（最小 60）；若规则命中动态间隔条件则以规则`scheduleIerval` 为准         |
+| `SCAN_ON_START`                | `false`                       | 启动即跑一轮扫描                                                                       |
+| `LOOKBACK_HOURS`               | `24`                          | 首次扫描/兜底窗口回溯小时数                                                            |
+| `OVERLAP_SECONDS`              | `300`                         | 相邻扫描窗口重叠秒数                                                                   |
+| `EXPORT_CONCURRENCY`           | `4`                           | 会话导出并发数                                                                         |
+| `TEXT_SCAN_LIMIT`              | `100000`                      | 单字段扫描字符上限（防灾难性回溯）                                                     |
+| `MAX_COORDS_PER_RULE`          | `50`                          | 单规则单会话坐标上限                                                                   |
+| `STORE_BATCH_SIZE`             | `200`                         | 写库批大小                                                                             |
+| `MAX_BACKFILL_HOURS`           | `168`                         | 补采最大跨度（小时）                                                                   |
+| `SCAN_USER_TEXT`               | `false`                       | 是否扫描 user 消息正文                                                                 |
+| `SCAN_REASONING`               | `false`                       | 是否扫描 reasoning 片段                                                                |
+| `DEDUP_BY_UPDATED`             | `true`                        | 去重是否比较会话`updated`；false 则严格按 id                                         |
+| `STATE_DIR`                    | `data`                        | 去重文件根目录，实际文件在`STATE_DIR/scanned/`                                       |
+
+**agent 鉴权链路**（`agent.py` + `process_auth.py`，按优先级）：
+
+1. 显式配置 `AGENT_PASSWORD`（与 `OPENCODE_SERVER_PASSWORD` 等价）或 `AGENT_TOKEN`，直接生成 Basic 头；
+2. 否则请求 `GET /testagent/server/auth` 自举，返回 `token` 即作为凭据，`token=null` 表示服务端未设密码；
+3. 自举返回 401/403/404 或业务请求返回 401（凭据过期）时，若开启 `AGENT_AUTH_PROCESS_LOOKUP`，用 `netstat` 定位监听 `AGENT_BASE_URL` 端口的 testagent 进程，读取其环境变量 `OPENCODE_SERVER_PASSWORD` / `OPENCODE_SERVER_USERNAME` 拼成 Basic 头（仅 Windows x64，凭据只存在内存中，日志不打印明文）；
+4. 全部失败时抛错并提示配置 `AGENT_PASSWORD` / `AGENT_TOKEN`，不再静默按免鉴权继续。
+
+这层进程兜底与旧版采集服务（`session-collect/session-collection`）一致：现场自举接口返回 401、但 agent 仍要求 Basic 认证时，靠它拿到真实密码。
+
+## 4. 设计说明
+
+### 4.1 规则加载与沙箱过滤（`rules.py`）
+
+- `rule-worker` 每 60 秒调用 `GET /api/v1/rules?enabledOnly=true` 拉取规则；本服务只按启用状态过滤，**沙箱过滤在采集端做**。
+- 每条规则用 `re.compile` 预编译；编译失败或缺少 `id/name/pattern` 的规则跳过并记 WARNING，不影响其他规则。
+- 沙箱匹配：`sandboxIds` 逗号分隔，空串表示全部沙箱；非空时当前 `TESTAGENT_CLOUD_SERVICE_ID` 必须在列表中（支持多值含空格）。
+- 规则同时携带 `scheduleIerval`（秒）用于 4.5 的动态定时；该值必须配合非空 `sandboxIds` 且沙箱命中才会改变扫描周期。
+- 拉取失败**保留上一版快照**并计数，第 1、11、21… 次失败打 WARNING，避免 manage 抖动导致整轮不采。
+- 规则为空或全部被沙箱过滤掉：本轮不采集，不是错误。
+- `GET /api/v1/rules` 返回当前内存快照，便于排查「规则是否已生效」。
+
+### 4.2 正则回溯风险
+
+标准库 `re` 没有超时机制，灾难性回溯会卡住扫描线程。三层缓解：
+
+1. 单字段文本截断 `TEXT_SCAN_LIMIT=100000` 字符；
+2. 单规则单会话用 `itertools.islice(finditer(...), MAX_COORDS_PER_RULE+1)` 惰性取，最多 50 个坐标；
+3. 规则在 manage 入库时即编译校验，非法正则返回 400，不会进规则表。
+
+### 4.3 命中坐标 JSON 规范
+
+`match_coords` 按规则分组：
 
 ```json
-{
-  "scanId": "20261116T100046-c134ae",
-  "sandboxId": "sbx-demo-001",
-  "collectedAt": 1794794446939,
-  "sessions": [ { "sessionId": "...", "sandboxId": "...", "state": "completed", "toolCalls": 5, "toolErrors": 1, "toolErrorRate": 0.2, "matchTypes": ["abnormal", "tool_error_rate"], "abnormalHits": [{ "rule": "python_traceback", "...": "..." }], "metricHits": [{ "rule": "工具错误率≥5%", "metric": "tool_error_rate", "operator": ">=", "threshold": 0.05, "value": 0.2 }], "toolStats": [], "...": "..." } ]
+[
+  {
+    "ruleId": "00025269a153e0eabe6258996892082d",
+    "coords": [
+      {
+        "field": "part.text",
+        "messageId": "msg_def8a1",
+        "partId": "prt_3f21",
+        "role": "assistant",
+        "start": 128,
+        "end": 151,
+        "line": 4,
+        "column": 12,
+        "match": "Traceback (most recent call last)"
+      }
+    ]
+  }
+]
+```
+
+| 键                         | 含义                                                               |
+| -------------------------- | ------------------------------------------------------------------ |
+| `ruleId`                 | 外层：对应哪条规则                                                 |
+| `coords`                 | 外层：该规则在本会话的全部命中                                     |
+| `field`                  | 固定枚举，见下表                                                   |
+| `messageId` / `partId` | 定位消息/片段；`info.title` 时为 `null`                        |
+| `role`                   | `user` / `assistant`；标题级为 `null`                        |
+| `start` / `end`        | 字段原始文本内的字符偏移，左闭右开（`match.start()/end()` 原值） |
+| `line` / `column`      | 由字段文本换算，1 起始；`column = start - rfind("\n", 0, start)` |
+| `match`                  | 命中文本快照，截断 200 字符                                        |
+
+扫描字段白名单（顺序固定，保证坐标稳定）：
+
+| `field`          | 取材位置                                              | 默认                     |
+| ------------------ | ----------------------------------------------------- | ------------------------ |
+| `info.title`     | `archive.info.title`                                | 开                       |
+| `message.error`  | `message.info.error` 序列化文本                     | 开                       |
+| `part.text`      | `part.text`（`type=text`，非 user、非 synthetic） | 开                       |
+| `tool.output`    | `part.state.output`（`type=tool`）                | 开                       |
+| `tool.error`     | `part.state.error`                                  | 开                       |
+| `part.reasoning` | `part.text`（`type=reasoning`）                   | 关（`SCAN_REASONING`） |
+| `user.text`      | `part.text`（`role=user`）                        | 关（`SCAN_USER_TEXT`） |
+
+单规则单会话坐标上限 `MAX_COORDS_PER_RULE=50`，超出截断。
+
+### 4.4 匹配与聚合算法（`scanner.py`）
+
+需求描述是「循环 session，每个 session 匹配所有规则」；实现把**规则提到外层**，结果等价且能在某规则命中满 50 条后提前结束该规则的遍历。
+
+```python
+for rule in rules:                       # 规则外层
+    coords = []
+    for unit in units:                   # 会话内扫描单元
+        text = unit.text[:TEXT_SCAN_LIMIT]
+        for m in islice(rule.regex.finditer(text), MAX_COORDS + 1):
+            coords.append(make_coord(unit, m, text))
+            if len(coords) >= MAX_COORDS:
+                break
+    if coords:
+        hits.append(RuleHit(rule.id, rule.name, coords))   # 规则名取当前最新
+
+# 一个会话聚合为一行；未命中任何规则返回 None（不写库）
+row = {
+    "sessionId": info["id"],
+    "sessionTitle": info.get("title") or "",
+    "ruleIds": [h.rule_id for h in hits],
+    "ruleNames": [h.rule_name for h in hits],
+    "matchCoords": [{"ruleId": h.rule_id, "coords": h.coords} for h in hits],
+    "collectedAt": collected_at,
 }
 ```
 
----
+`ruleIds` / `ruleNames` / `matchCoords` 三个数组下标一一对应；manage 侧按 `(sandboxId, sessionId)` 唯一键整体覆盖写入。
 
-## 1. 接口分析结论（步骤一）
+### 4.5 扫描调度与去重文件（`app.py` / `state.py`）
 
-### testagent-core（`packages/opencode/src/server/...`）
+| 线程            | 周期                         | 行为                           |
+| --------------- | ---------------------------- | ------------------------------ |
+| `rule-worker` | 60s（`RULE_POLL_SECONDS`） | `RuleCache.refresh()`        |
+| `scan-worker` | 动态：默认 3600s，规则可覆盖 | `scanner.run_scheduled(...)` |
 
-| 用途             | 接口                                                                               | 关键实现                                                                                                                                                                                                                                                                              |
-| ---------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 会话列表（分页） | `GET /experimental/session?start=<ms>&cursor=<ms>&limit=<n>`                     | `groups/experimental.ts` `SessionListQuery`；`session/session.ts` `listGlobal` 按 `time_updated desc` 排序，`start` 为下界、`cursor` 为上界（`time_updated < cursor`），响应头 `x-next-cursor` 给出下一页游标；不可用时回退普通 `/session` 单页（会告警可能漏扫） |
-| 会话列表（普通） | `GET /session?start=<ms>&limit=<n>&directory=<dir>`                              | `groups/session.ts` `ListQuery`；只有下界 `start`、无游标，无法向前翻页；仅作分页接口不可用时的兜底                                                                                                                                                                             |
-| 运行状态         | `GET /session/status`                                                            | `session/status.ts`：仅返回**非 idle** 的会话（`busy` / `retry`），idle 会被删除，因此"不在表里"即"已结束"                                                                                                                                                                |
-| 单个会话         | `GET /session/{id}`                                                              | 返回`Session.Info`（`id` / `parentID` / `title` / `directory` / `time.created                                                                                                                                                                                               |
-| 消息             | `GET /session/{id}/message`                                                      | `MessageV2.WithParts[]`，含 `text` / `tool` / `retry` / `step-finish` 等 part                                                                                                                                                                                               |
-| 归档（首选）     | `GET /session/{id}/export`                                                       | `session/archive.ts`：一次返回 `{ info, messages }`，`sanitize=true` 可脱敏                                                                                                                                                                                                     |
-| 鉴权             | `Authorization: Basic base64(OPENCODE_SERVER_USERNAME:OPENCODE_SERVER_PASSWORD)` | `server/auth.ts`；未设置密码时不校验                                                                                                                                                                                                                                                |
-| 取凭据           | `GET /testagent/server/auth` → `{username, token}`                            | `groups/testagent.ts` + `middleware/authorization.ts`；`token` 就是 `base64(user:password)`，无密码时为 `null`；**仅回环地址免凭据**，远程需服务端 `TESTAGENT_SERVER_AUTH_PUBLIC=1`                                                                                 |
-| 实例目录         | `x-opencode-directory: <percent-encoded>` 或 `?directory=`                     | `middleware/workspace-routing.ts`，header 含 `%` 时服务端会 decode                                                                                                                                                                                                                |
+**动态定时规则**：`scan-worker` 不再固定整点触发，而是维护独立的「下一次触发时刻」`next_scan_monotonic`（首次 = 启动时刻 + 间隔，之后 = 每次扫描结束时刻 + 间隔），按 1 秒粒度轮询逼近该时刻。生效间隔由 `RuleCache.effective_interval()` 计算：
 
-工具调用与错误的结构（`session/message-v2.ts`）：
+- 条件：规则 `sandboxIds` 非空（配置了沙箱 ID 集合）、`scheduleIerval > 0`、当前沙箱命中该集合。沙箱过滤已在 `compile_rule` 完成，集合为空的规则一律不参与。
+- 多条规则同时满足时**取最小间隔**，保证每条规则的定时要求都被满足。
+- 都不满足时用 `SCAN_INTERVAL_SECONDS`（默认 3600）。实际值有 60 秒下限，防止配置过小导致忙等。
+- 规则加载（每 60 秒）改写了生效间隔时，**立即按新间隔触发一次采集**，不再等旧间隔走完；下一次触发时刻 = 该次扫描结束时刻 + 新间隔。启动时若已命中带间隔的规则，同样立即采集一次（不受 `SCAN_ON_START=false` 影响）。间隔从规则值恢复默认时只重置计时，不额外采集。
+- 无论扫描成功失败都推进计时基准；`GET /health`、`/api/v1/status` 的 `scanIntervalSeconds` / `scanIntervalRuleId` / `scanIntervalRuleName` 可查看当前值与来源。
 
-* `part.type == "tool"` → `state.status ∈ {pending, running, completed, error}`，失败时有 `state.error`；
-* `part.type == "retry"` → LLM 重试；`part.type == "step-finish".reason` 为结束原因；
-* assistant 消息 `error` 形如 `{ "name": "APIError" | "MessageAbortedError" | ... , "data": { "message": ... } }`；
-* assistant 消息 `time.completed` 存在才代表这一轮生成正常收尾。
+**例子**（`SCAN_INTERVAL_SECONDS=3600`，当前 `sandboxId=sb-1`）：
 
-### testagent-kilo
+| 规则                  | sandboxIds       | scheduleIerval | 是否参与间隔计算 | 原因                                 |
+| --------------------- | ---------------- | -------------- | ---------------- | ------------------------------------ |
+| A「包含 python 字样」 | `[sb-1, sb-3]` | 60             | 是               | 非空沙箱集合包含当前 sb-1，且 60 > 0 |
+| B「错误日志」         | `[sb-2]`       | 120            | 否               | 沙箱集合不含 sb-1                    |
+| C「全局规则」         | `[]`           | 300            | 否               | 沙箱集合为空，按设计不参与动态间隔   |
 
-`packages/kilo-vscode/src/testagent/cloud/archive-api.ts` 是现成的调用方参考：它正是用
-`session/{id}/export`（404 时回退 `session/{id}` + `session/{id}/message`）+ Basic 认证 +
-`x-opencode-directory` 头来搬运会话，本项目客户端的实现与之保持一致（含回退逻辑）。
+因此本沙箱生效间隔 = `min(60)` = **60 秒**，`scanIntervalRuleId` 为规则 A。若把 A 停用或改成只含 sb-3，则没有命中规则，间隔回落到默认 **3600 秒**；若当前沙箱改为 sb-2，则只有 B 命中，间隔为 **120 秒**。若某条命中规则配置了 `scheduleIerval=10`，最终仍按 **60 秒**下限执行，不会忙等。`rule-worker` 每 60 秒重算一次；当 A 从 60 秒改成 300 秒时，下一次规则加载后立即采集一次，随后 due 按 300 秒重置。
 
-### 鉴权：401 与凭据来源
-
-服务端设了 `OPENCODE_SERVER_PASSWORD` 时，除公开路径外所有接口都要求 Basic 认证，直接调
-`GET /session` 就是 `401 Unauthorized`。这个密码由扩展在派生 `serve` 进程时随机生成
-（`kilo-vscode/src/services/cli-backend/server-manager.ts` → `OPENCODE_SERVER_PASSWORD`），
-外部进程拿不到，但服务端提供了自举接口：
-
-| 方式                             | 取值                                                                                                | 适用                                                                            |
-| -------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `GET /testagent/server/auth`   | `{"username": "...", "token": "<base64(user:password)>" \| null}`，`null` 表示未设密码、无需鉴权 | 同机/同容器回环可直接访问；远程调用需服务端设`TESTAGENT_SERVER_AUTH_PUBLIC=1` |
-| `Authorization: Basic <token>` | 自己拼用户名密码                                                                                    | 已知密码（`AGENT_PASSWORD`）或已知 token（`AGENT_AUTH_TOKEN`）              |
-| `?auth_token=<token>`          | 与上面同一个 token                                                                                  | Web UI 分享链接用的形式，等价于 Basic 头                                        |
-
-客户端默认走自举：首次请求前 `GET /testagent/server/auth` 拿 token 并缓存，后续请求带
-`Authorization: Basic <token>`；遇到 `401` 会丢弃缓存重新自举一次并重试；`token=null`
-时不带鉴权头。
-
-**旧版核心兜底**（实测 2026-09-15 构建的 `testagent.exe` 就是这种情况）：二进制里没有
-自举接口（请求返回 401，因为鉴权中间件在路由之前拦截），密码只存在于扩展 spawn 的
-`testagent.exe serve` 进程环境变量里。此时客户端按下面顺序兜底：
-
-1. 用 `netstat -ano` 找到监听 agent 端口的进程 PID；
-2. 读该进程环境块（`NtQueryInformationProcess` + `ReadProcessMemory`，仅 Windows）；
-3. 取 `OPENCODE_SERVER_PASSWORD` / `OPENCODE_SERVER_USERNAME` 拼 Basic 凭据。
-
-旧版核心的 `/session/{id}/export` 路由不存在时返回 Web UI 的 HTML 页（200 + text/html），
-客户端识别到非 JSON 后会自动回退 `GET /session/{id}` + `GET /session/{id}/message`。
-
-以上两种情况都已在本机真实 testagent.exe 上跑通：`listed=3 / analyzed=3 / matched=1 / submitted=1`，入库请求携带 `sandboxId` + 命中的会话明细。
-
-> 结论：**"已完成的 session" 没有专门接口**，需要 `GET /session` 列表 + `GET /session/status`
-> 过滤运行中，再拉 `{id}/export` 逐条解析。本项目按此实现，语义为：
-> ①不在 busy/retry 状态；②消息流正常收尾（`time.completed` 存在且无错误）。
-
----
-
-## 2. 架构与流程
-
-```
-┌────────────────┐   每小时（整点）   ┌──────────────────────────────────────────┐
-│ ScanScheduler  │ ───────────────▶  │ 空闲门控：/session/status + 最近活动时间   │
-│ 整点触发        │                   │ Scanner.scan()（窗口 = max(水位线, 今天0点)）│
-└────────────────┘                   │  1 GET /session?start=水位线             │
-                                     │  2 GET /session/status → 跳过 busy/retry │
-┌────────────────┐                   │  3 GET /session/{id}/export（并发 N）     │
-│ StateStore     │ ◀── 水位线/去重 ──│  4 analyze_session() → 状态+正则+数据规则 │
-│ data/state.json│                   │  5 按 updated 升序分批（STORE_BATCH_SIZE）│
-└────────────────┘                   │  6 每批 POST 入库，逐批推进水位线        │
-                                     └──────────────────────────────────────────┘
+```python
+current = runtime.scan_interval
+interval = max(60, current.seconds)
+now = time.monotonic()
+due = runtime.next_scan_monotonic
+if due is None:
+    runtime.next_scan_monotonic = now + interval   # 首次：建立基准
+    runtime._active_interval = interval
+    if current.rule_id:
+        self._scheduled_scan()                     # 启动即命中规则：立即采集
+elif runtime._active_interval != interval:
+    runtime._active_interval = interval
+    if current.rule_id:
+        self._scheduled_scan()                     # 间隔变化：立即采集一次
+    else:
+        runtime.next_scan_monotonic = time.monotonic() + interval  # 恢复默认：只重置计时
+if now >= due:
+    self._scheduled_scan()                         # 内部 finally 推进 due = 结束时点 + interval
+else:
+    time.sleep(min(1.0, due - now))
 ```
 
-* **定时节奏**：每小时整点触发（`SCAN_ALIGN_TO_HOUR=true`）；
-* **当天窗口**：`SCAN_SAME_DAY_ONLY=true`（默认）时窗口下界钳到**本地 00:00** ——
-  `max(lastProcessedUpdated - SCAN_OVERLAP_SECONDS, 今天0点)`，首次为 `max(now - LOOKBACK, 今天0点)`；
-  所以不会回扫昨天及更早的会话。水位线锚点是**已成功处理会话的最大 `time.updated`**
-  （`lastProcessedUpdated`），不是扫描结束的墙上时间——即便某轮耗时很久，也不会跳过期间
-  新增但尚未扫到的会话。首次拉取用 `/experimental/session` 的 `cursor` 翻页覆盖整个窗口，
-  不受单页 `AGENT_LIST_LIMIT` 截断；窗口内会话超过 `SCAN_MAX_SESSIONS` 时先处理最早的一批。
-* **分批入库**：命中会话按 `updated` 升序切成 `STORE_BATCH_SIZE`（默认 50）条一批，
-  每批独立 POST 到 session-manager 入库；一批成功后立即把水位线推进到该批已处理的
-  最大 `updated` 并落盘，中途崩溃也不丢进度。
-* **空闲期门控**：触发后先判定 agent 是否空闲 —— `GET /session/status` 无 `busy/retry`，
-  且最近一次会话 `time.updated` 距今超过 `SCAN_IDLE_QUIET_SECONDS`（默认 300s）。
-  不满足则每 `SCAN_IDLE_RETRY_SECONDS`（默认 60s）复查，最多等
-  `SCAN_IDLE_MAX_WAIT_SECONDS`（默认 1800s）；超时跳过本轮，等下个整点。
-  状态接口不可用时按"活动期"处理（宁可晚扫，不在跑任务时扫）。
-  `POST /api/v1/scan` 默认**强制扫描**（人工触发），传 `waitForIdle=true` 才遵守门控。
-* **去重**：每个 session 记一条签名（`updated|matchTypes|命中的规则名列表`），
-  按签名去重（`stored`）；只有规则命中结果变化才会重新入库。
-  `STORE_ONLY_NEW=false` 可关闭去重。
-* **并发**：`AGENT_CONCURRENCY` 控制同时拉取的会话数；单条会话失败只计数，不中断整轮。
+> 注意：不能以 `last_scan_monotonic or now` 作为倒计时基准——首次扫描前基准为空时每轮都会重置成完整间隔，导致定时扫描**永不触发**（`SCAN_ON_START=false` 时的历史 bug）。`nextScanAt` 同样基于固定 due 展示，不会随时间整体平移。
 
-### 代码结构
+扫描流程：
 
-```
-app/
-  config.py        环境变量 → Settings（含沙箱 ID 解析、脱敏快照）
-  models.py        SessionAnalysis / ScanResult / SendResult（含 camelCase 输出）
-  patterns.py      正则文本证据引擎（规则来自 manager，不内置）
-  metric_rules.py  数据规则：指标表达式解析 + 按固定数据规范比较指标
-  session_state.py 会话终结状态判定（core/kilo IdleReason 语义，非正则）
-  analyzer.py      单个 session 的结构化分析 + 三类规则命中判定
-  agent_client.py  agent HTTP 客户端（重试、export 回退、Basic/directory 头）
-  state.py         去重与水位线（原子写 JSON，支持按天截断）
-  timeutil.py      本地自然日边界（当天 00:00）
-  scheduler.py     整点定时 + 空闲期门控（等不到就跳过本轮）
-  scanner.py       扫描编排（分批入库 + 逐批推进水位线）
-  scheduler.py     整点对齐的定时器
-  api.py           FastAPI 路由
-  main.py          启动入口
-dev/
-  mock_agent.py    假 agent（4 个样例会话，覆盖状态/正则/数据命中 + 运行中跳过）
-  mock_manager.py  假 session-manager（规则下发 + 入库接收）
-tests/             111 个用例：配置 / 分析器 / 规则 / 状态 / 扫描 / 接口 / 调度 / 管理器对接
-```
+1. **时间窗口**：下界 `max(last_end_ms - OVERLAP_SECONDS, now - LOOKBACK_HOURS)`，首次用 `now - LOOKBACK_HOURS`。
+2. **会话列表**：优先 `GET /experimental/session?start=<ms>&limit=100`，按响应头 `x-next-cursor` 翻页拉全（最多 200 页），按 id 去重；404/405/501 回退 `GET /session?start=<ms>&limit=n` 单页并记 WARNING（可能漏采）。
+3. **状态过滤**：`GET /session/status` 返回 `type=busy/retry` 的会话跳过，计 `skippedBusy`。
+4. **去重过滤**：读当天 `data/scanned/YYYY-MM-DD.jsonl` 到内存字典；`updated` 未变（或 `DEDUP_BY_UPDATED=false` 时 id 已存在）则跳过，计 `skippedDedup`。
+5. **并发导出**：`ThreadPoolExecutor(EXPORT_CONCURRENCY)` 调 `GET /session/{id}/export`；不支持时回退 `GET /session/{id}` + `GET /session/{id}/message`。现场 agent 的老版本没有 export 路由，会返回 **200 + text/html** 的 Web UI 页面，客户端把「非 JSON 响应」与 400/404/405/501 一样视为不支持并自动回退（旧版采集服务同款处理）。导出失败计入 `skippedBusy`，不写去重文件，下轮重试。
+6. **匹配并聚合**：见 4.4；未命中不写库但仍占去重记录。
+7. **批量写库**：每 `STORE_BATCH_SIZE=200` 行POST `/api/v1/collections`；成功批次把 `(session_id, updated)` 追加到当天去重文件并 flush；失败批次**不写**去重文件，下轮重试；已成功批次正常记录。
 
----
-
-## 3. 快速开始
-
-```bash
-# Python 3.12+
-python -m pip install -e ".[dev]"
-
-cp .env.example .env          # Windows: copy .env.example .env
-# 启动时会自动加载工作目录下的 .env（不覆盖进程已有环境变量）
-# 按需修改，至少设置 TESTAGENT_CLOUD_SERVICE_ID / AGENT_BASE_URL
-```
-
-环境变量（进程环境优先；不强制读取 `.env`，需要时自行 export 或交给容器注入）：
-
-| 变量                                    | 默认                       | 说明                                                                                                                                                                                                                                                                                        |
-| --------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TESTAGENT_CLOUD_SERVICE_ID`          | 空（自动探测）             | **沙箱 ID**，入库必带。兼容旧名`SANDBOX_ID`/`TESTAGENT_SANDBOX_ID`/`AGENT_SANDBOX_ID`/`SANDBOX_SERVICE_ID`（优先级递减），或用 `SANDBOX_ID_ENV_KEY` 指定任意 key；全部为空时启动会尝试从 agent 进程环境变量兜底读取（Windows，含 `TESTAGENT_SAP_ID` 等平台实例标识） |
-| `AGENT_BASE_URL`                      | `http://127.0.0.1:4096`  | agent 地址（也接受`OPENCODE_BASE_URL`）                                                                                                                                                                                                                                                   |
-| `AGENT_USERNAME` / `AGENT_PASSWORD` | `opencode` / 空          | Basic 认证（也接受`OPENCODE_SERVER_USERNAME`/`OPENCODE_SERVER_PASSWORD`）                                                                                                                                                                                                               |
-| `AGENT_AUTH_TOKEN`                    | 空                         | 直接给`base64(user:password)`，等价分享链接里的 `auth_token`（也接受 `OPENCODE_SERVER_AUTH_TOKEN`）                                                                                                                                                                                   |
-| `AGENT_AUTH_BOOTSTRAP`                | `true`                   | 无密码/令牌时向 agent 自举凭据                                                                                                                                                                                                                                                              |
-| `AGENT_AUTH_PATH`                     | `/testagent/server/auth` | 自举接口路径                                                                                                                                                                                                                                                                                |
-| `AGENT_AUTH_PROCESS_LOOKUP`           | `true`                   | 兜底（仅 Windows）：自举 404/401/403 时读本机 testagent 进程环境变量里的`OPENCODE_SERVER_PASSWORD`                                                                                                                                                                                        |
-| `AGENT_DIRECTORY`                     | 空                         | 会话所在目录，留空用 agent 的 cwd                                                                                                                                                                                                                                                           |
-| `AGENT_LIST_LIMIT`                    | `200`                    | 单次列表拉取上限                                                                                                                                                                                                                                                                            |
-| `AGENT_CONCURRENCY`                   | `4`                      | 并发拉取会话数                                                                                                                                                                                                                                                                              |
-| `SCAN_INTERVAL_SECONDS`               | `3600`                   | 扫描间隔                                                                                                                                                                                                                                                                                    |
-| `SCAN_ALIGN_TO_HOUR`                  | `true`                   | 对齐整点（每小时第 0 分钟）                                                                                                                                                                                                                                                                 |
-| `SCAN_ON_START`                       | `true`                   | 启动即扫一轮（同样受空闲门控约束）                                                                                                                                                                                                                                                          |
-| `SCAN_SAME_DAY_ONLY`                  | `true`                   | 只扫当天（本地 00:00 起）的会话                                                                                                                                                                                                                                                             |
-| `SCAN_IDLE_REQUIRED`                  | `true`                   | 只在空闲期扫描                                                                                                                                                                                                                                                                              |
-| `SCAN_IDLE_QUIET_SECONDS`             | `300`                    | 最近多少秒无会话更新才算空闲                                                                                                                                                                                                                                                                |
-| `SCAN_IDLE_RETRY_SECONDS`             | `60`                     | 非空闲时复查间隔                                                                                                                                                                                                                                                                            |
-| `SCAN_IDLE_MAX_WAIT_SECONDS`          | `1800`                   | 单轮最多等多久，超时跳过本轮                                                                                                                                                                                                                                                                |
-| `SCAN_LOOKBACK_HOURS`                 | `24`                     | 首次扫描回溯窗口                                                                                                                                                                                                                                                                            |
-| `SCAN_OVERLAP_SECONDS`                | `120`                    | 窗口重叠，防边界漏扫                                                                                                                                                                                                                                                                        |
-| `SCAN_MAX_SESSIONS`                   | `500`                    | 单轮最多扫描会话数                                                                                                                                                                                                                                                                          |
-| `TOOL_ERROR_RATE_THRESHOLD`           | `0.05`                   | 已废弃，不再参与命中判定                                                                                                                                                                                                                                                                    |
-| `MIN_TOOL_CALLS`                      | `1`                      | 参与错误率计算的最小调用次数                                                                                                                                                                                                                                                                |
-| `STORE_ONLY_NEW`                      | `true`                   | 只入库新增/签名变化的会话（按命中规则签名去重）                                                                                                                                                                                                                                             |
-| `STORE_DRY_RUN`                       | `false`                  | 全局 dry-run（只分析不入库）                                                                                                                                                                                                                                                                |
-| `STORE_BATCH_SIZE`                    | `50`                     | 每批入库的会话数，逐批推进水位线                                                                                                                                                                                                                                                            |
-| `STATE_FILE`                          | `data/state.json`        | 去重与水位线文件                                                                                                                                                                                                                                                                            |
-| `SERVICE_HOST` / `SERVICE_PORT`     | `0.0.0.0` / `8080`     | 服务监听地址                                                                                                                                                                                                                                                                                |
-
-启动服务：
-
-```bash
-python -m app.main          # 或：uvicorn app.main:app --host 0.0.0.0 --port 8080
-```
-
----
-
-## 4. 服务接口
-
-| 方法 | 路径                                                                 | 说明                                                                            |
-| ---- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| GET  | `/health`                                                          | 状态、沙箱 ID、调度信息（`?probe=1` 顺带探测 agent 连通性）                   |
-| GET  | `/api/v1/sessions/completed?sinceHours=24&limit=100&analyze=false` | 查询已完成会话；`analyze=true` 时返回完整判定结果，只保留 `state=completed` |
-| POST | `/api/v1/scan`                                                     | 立即扫一轮。Body：`{"sinceHours":1,"dryRun":false,"includeSessions":true}`    |
-| GET  | `/api/v1/scans?limit=10`                                           | 最近扫描记录（进程内保留 20 条）                                                |
-| GET  | `/api/v1/scans/latest`                                             | 最近一次扫描的完整结果                                                          |
-| GET  | `/api/v1/state`                                                    | 去重状态概览（入库数、水位线）                                                  |
-| GET  | `/api/v1/config`                                                   | 生效配置（密码/令牌只显示是否设置）                                             |
-| GET  | `/docs`                                                            | OpenAPI 文档                                                                    |
-
-示例：
-
-```bash
-curl "http://127.0.0.1:8080/health"
-curl -X POST http://127.0.0.1:8080/api/v1/scan -H 'Content-Type: application/json' -d '{"sinceHours":1}'
-```
-
-`POST /api/v1/scan` 响应（节选）：
+去重文件格式（每行一个 JSON 对象）：
 
 ```json
-{
-  "scanId": "20261116T100046-c134ae",
-  "sessionsListed": 4, "sessionsAnalyzed": 3, "sessionsSkippedBusy": 1,
-  "matchedCount": 3, "submittedCount": 3,
-  "matchTypeCounts": {"completed": 1, "abnormal": 2},
-  "storage": {"ok": true, "statusCode": 200, "attempts": 1},
-  "submittedSessionIds": ["ses_demo_ok", "ses_demo_traceback", "ses_demo_tool_error"]
-}
+{"id":"ses_xxx","updated":1795573597645}
 ```
 
----
+每次定时扫描开始会删除 `data/scanned/` 下非今日文件。每日清零意味着次日首轮全量重扫并覆盖写库，靠 manage 侧唯一键 `(sandbox_id, session_id)` 保证幂等，无脏数据。`force=true` 忽略当天去重文件强制重扫，但仍会写回去重文件；手动扫描同样会先清理过期文件。
 
-## 5. 判定细节
-
-`state` 直接取 core/kilo 的 `IdleReason` 值：`completed`（正常完成）/
-`user_abort`（`MessageAbortedError`，用户中断）/ `error`（其它 assistant 错误）/
-`unfinished`（还没 idle）/ `empty`。它决定状态规则（`state`）是否命中，是采集的主判定
-依据；`stateHits` 记录命中的状态规则。正则/数据规则由用户在 session-manager 配置，
-采集服务不内置任何规则。
-
-下表假设默认三条规则（state:completed / state:error / tool_error_rate>=0.05）启用：
-
-| 场景                                                  | state      | 命中规则                  | 是否采集 |
-| ----------------------------------------------------- | ---------- | ------------------------- | -------- |
-| 正常收尾（含纯代码问答，无成功标记文本）              | completed  | 状态规则 completed        | 是       |
-| 正常收尾但文本/工具输出里有异常文本（需配置对应正则） | completed  | 状态 completed + 异常正则 | 是       |
-| 5 次工具调用 1 次失败（20%）                          | completed  | 状态 completed + 数据规则 | 是       |
-| 21 次调用 1 次失败（4.76%），无文本命中               | completed  | 状态 completed            | 是       |
-| assistant`APIError`                                 | error      | 状态规则 error            | 是       |
-| 用户中断（`MessageAbortedError`）                   | user_abort | 无（独立状态）            | 否       |
-| 消息没有`time.completed`                            | unfinished | 无（还没 idle）           | 否       |
-| 工具仍 running                                        | unfinished | 无                        | 否       |
-
-正则扫描 assistant 文本、工具输出、工具错误文本、assistant/retry 错误文本；
-单字段最多扫 20000 字符、每规则最多留 3 条命中摘要。数据规则按
-`METRIC_FIELDS` 中登记的指标字段求值，命中详情写入 `metricHits`。
-三类规则可同时命中，此时 `matchTypes` 同时包含对应的
-`abnormal` / `completed` / `tool_error_rate`（或其它指标记为 `data_metric`）。
-
----
-
-## 6. 本地联调（不需要真 testagent）
+### 4.6 补采（backfill）
 
 ```bash
-# 两个终端分别执行（Git Bash / Linux）
-python dev/mock_agent.py --port 4096
-python dev/mock_manager.py --port 8091
-
-SANDBOX_ID=sbx-demo-001 AGENT_BASE_URL=http://127.0.0.1:4096 \
-MANAGER_BASE_URL=http://127.0.0.1:8091 SCAN_ON_START=false \
-python -m app.main
-
-curl -X POST http://127.0.0.1:8080/api/v1/scan -H 'Content-Type: application/json' -d '{"sinceHours":1}'
+curl -X POST http://127.0.0.1:8081/api/v1/backfill \
+  -H 'Content-Type: application/json' \
+  -d '{"startTime":"2026-11-25 00:00:00","endTime":"2026-11-25 23:59:59"}'
 ```
 
-**PowerShell 用户注意**：上面 `VAR=value` 前缀 + `\` 续行是 bash 语法，PowerShell
-**不支持**（赋值不会生效、`\` 也不是续行符）。PowerShell 请写成每个变量一条
-`$env:` 赋值，用分号或换行分隔：
+- 时间支持 `YYYY-MM-DD HH:MM:SS`、`YYYY/MM/DD HH:MM:SS`、`ISO8601`、毫秒整数（数字字符串也接受）。
+- 以 `[startTime, endTime]` 作为 `time.updated` 窗口拉会话，**忽略去重文件强制重扫**，写库走同一 upsert。
+- **不写去重文件**：避免把历史窗口会话误标为「今天已扫」导致定时任务跳过；重复补采是幂等的。
+- 与定时扫描/手动扫描共用 `_running` 锁，冲突返回 409。
+- 跨度上限 `MAX_BACKFILL_HOURS=168`，超限返回 400。
 
-```powershell
-python dev/mock_agent.py --port 4096
-python dev/mock_manager.py --port 8091
+### 4.7 错误处理约定
 
-$env:SANDBOX_ID="sbx-demo-001"
-$env:AGENT_BASE_URL="http://127.0.0.1:4096"
-$env:MANAGER_BASE_URL="http://127.0.0.1:8091"
-$env:SCAN_ON_START="false"
-$env:SCAN_ALIGN_TO_HOUR="false"
-python -m app.main
+| 场景                   | 行为                                               |
+| ---------------------- | -------------------------------------------------- |
+| manage 规则接口不可用  | 保留上次快照；连续失败按 1/11/21… 次打 WARNING    |
+| 规则为空或全被沙箱过滤 | 本轮不采集，不是错误                               |
+| 单条会话状态查询失败   | 按状态未知处理，继续扫描                           |
+| 单条会话导出失败       | 计`skippedBusy` 跳过，不写去重文件，下轮重试     |
+| 单批写库失败           | 该批不写去重文件；manage 5xx 按 1s/2s/4s 重试 3 次 |
+| 扫描/补采并发          | 非阻塞锁，冲突返回 409`SCAN_IN_PROGRESS`         |
+| 时间格式/区间非法      | 返回 400`VALIDATION_ERROR`                       |
 
-curl.exe -X POST http://127.0.0.1:8080/api/v1/scan -H "Content-Type: application/json" -d '{\"sinceHours\":1}'
+### 4.8 采集日志与运行观测
+
+默认 `LOG_LEVEL=INFO`，日志前缀含进程 id 与线程名（`[pid/threadName]`），用于区分多进程/多线程来源。每轮采集（定时/手动/补采）都会分配一个进程内递增的 `scanSeq`，触发日志、`采集开始`、`采集结束`、`采集异常终止` 都带同一个序号，便于把同一轮日志对齐：
+
+```text
+2026-11-30 16:10:41,868 INFO    [24460/scan-worker] __main__ | 定时扫描触发: scanSeq=#3 间隔=60 秒（规则 #...）
+2026-11-30 16:10:41,869 INFO    [24460/scan-worker] scanner | 采集开始: scanSeq=#3 kind=scheduled 窗口=... force=False dryRun=False ignoreDedup=False
+2026-11-30 16:10:41,869 INFO    [24460/scan-worker] scanner |   参数说明:
+2026-11-30 16:10:41,869 INFO    [24460/scan-worker] scanner |   - kind=scheduled：定时扫描（按生效间隔触发）
+2026-11-30 16:10:41,869 INFO    [24460/scan-worker] scanner |   - 命中条件：规则需 enabled=1、deleted=0、配置了沙箱集合且包含当前 sandboxId，且 scheduleIerval>0（秒）
+2026-11-30 16:10:41,869 INFO    [24460/scan-worker] scanner |   - 间隔取值：多条命中取最小值；无命中用 SCAN_INTERVAL_SECONDS（默认 3600）；最终下限 60 秒
+2026-11-30 16:10:41,869 INFO    [24460/scan-worker] scanner |   - 举例：规则A(sandboxIds=[sb-1,sb-3], 60s) 与规则B(sandboxIds=[sb-2], 120s)，当前 sb-1 → 取 60s；两条都不命中 sb-1 → 用默认 3600s
+2026-11-30 16:10:41,910 INFO    [24460/scan-worker] scanner | 采集结束: scanSeq=#3 kind=scheduled {...}
 ```
 
-更省事的做法：`Copy-Item .env.example .env`，把值写进 `.env` 后直接
-`python -m app.main`（服务启动时会自动加载，进程环境变量优先于 `.env`）。
-若 `TESTAGENT_CLOUD_SERVICE_ID` 没配上，启动日志会有明确 WARNING。
+| 阶段 | 日志关键字                                       | 含义                                                             |
+| ---- | ------------------------------------------------ | ---------------------------------------------------------------- |
+| 开始 | `采集开始`                                     | kind、窗口、force/dryRun/ignoreDedup 值 + 紧随其后的逐项含义说明 |
+| 拉取 | `会话列表拉取完成`                             | 窗口内会话数                                                     |
+| 筛选 | `运行状态与去重文件加载完成`、`会话筛选完成` | busy/retry、重复过滤结果                                         |
+| 导出 | `开始导出会话`、`会话导出完成`               | 并发数、成功/失败数；单条失败另打 WARNING                        |
+| 匹配 | `规则匹配开始`、`规则匹配完成`               | 参与规则数、扫描/命中会话数                                      |
+| 写库 | `准备写库`、`提交写库批次`、`写库批次完成` | 行数与 inserted/updated/failed                                   |
+| 结束 | `采集结束`                                     | 一行 JSON 汇总全部统计与耗时（durationMs）                       |
+| 异常 | `采集异常终止`                                 | 带堆栈，锁一定释放                                               |
 
-假 agent 内置 4 个会话：成功规则命中、异常规则命中（Traceback）、
-工具错误文本命中异常规则、运行中（会被跳过）。
-加 `--idle` 可模拟空闲期（清空运行状态、最近活动推到 1 小时前），用于验证空闲门控；
-不加时因为有 busy 会话，定时扫描会被判定为"非空闲"而跳过。
-加上 `--password s3cret` 可以模拟需要 Basic 鉴权的服务端（它的
-`GET /testagent/server/auth` 会返回 `{"username":"opencode","token":"<base64>"}`，
-其余接口不带凭据即 `401`），用来验证自举链路：
+`采集开始` 之后紧跟的「参数说明」按行拆成独立日志记录（不再是单条多行日志），逐项解释本轮每个参数的含义与当前取值：
+
+- `kind=scheduled`：定时扫描（按生效间隔触发）；`manual`：手动扫描（`POST /api/v1/scan`）；`backfill`：补采（`POST /api/v1/backfill`，按指定时间区间）。定时扫描额外打印「命中条件 / 间隔取值 / 触发节奏 / 举例」四行，说明当前间隔是怎么算出来的。
+- `窗口`：按会话 `time.updated` 过滤，区间为 `[max(上次结束-重叠秒数, 当前-回溯小时), 当前]`（**非创建时间**）。这正是「今天 0 点后只有 1 条，但 24h 窗口里有昨天会话」的原因。
+- `force=False`：已采集过的会话按去重文件跳过；`force=True`：忽略去重重新采集，但仍写回去重文件。
+- `dryRun=False`：匹配后实际写库；`dryRun=True`：只做规则匹配不写库（验证规则用，目前仅补采支持）。
+- `ignoreDedup=False`：按去重文件过滤，采集后写回去重文件；`ignoreDedup=True`：忽略去重且结果不写回去重（补采专用，可重复补同一批会话）。
+
+并发冲突打 `已有采集任务在执行，跳过本次…`；自举接口不可用时打 `agent 自举接口…返回 401…尝试进程环境变量兜底`。`GET /api/v1/status` 可看 `running`、`lastScanAt`、`lastStats`、`lastError`，与日志互为补充。
+
+## 5. 接口契约
+
+统一约定：JSON 接口请求头 `Content-Type: application/json`；时间输出 `YYYY-MM-DD HH:MM:SS`；布尔 query 用 `true/false/1/0`。
+
+**统一响应结构**：所有接口均返回 `{"returnCode": string, "errorMsg": string|null, "body": object|null}`。成功 `returnCode="SUC0000"` 且 `errorMsg=null`，`body` 为业务数据（下文「出参」均指 `body`）；失败 `returnCode` 为 BEE 码、`errorMsg` 为原因、`body=null`，HTTP 状态码保持现状。错误码映射：`VALIDATION_ERROR→BEE0002`、`NOT_FOUND→BEE0003`、`SCAN_IN_PROGRESS→BEE0005`、`AGENT_ERROR→BEE0006`、`INTERNAL_ERROR→BEE9999`。
+
+### 5.1 `GET /health`
+
+- 入参：无。
+- 出参：
+
+| 字段                    | 类型          | 含义                                                         |
+| ----------------------- | ------------- | ------------------------------------------------------------ |
+| `status`              | string        | 服务状态，恒为`ok`                                         |
+| `sandboxId`           | string        | 当前`TESTAGENT_CLOUD_SERVICE_ID`                           |
+| `userId`              | string        | 当前`TESTAGENT_CLOUD_SERVICE_USER`                         |
+| `rules`               | int           | 内存规则快照中已编译且沙箱匹配的规则数                       |
+| `ruleUpdatedAt`       | string / null | 上次成功拉取规则的时间；从未成功为`null`                   |
+| `scanIntervalSeconds` | int           | 当前生效的扫描间隔（秒，含 60 秒下限）                       |
+| `scanIntervalRuleId`  | string / null | 触发动态间隔的规则 id（32 位十六进制）；用默认值时为`null` |
+| `lastScanAt`          | string / null | 上次扫描/补采开始时间                                        |
+| `nextScanAt`          | string        | 按当前间隔计算的下次扫描时间                                 |
+| `running`             | bool          | 当前是否有扫描或补采在执行                                   |
+| `time`                | string        | 服务当前时间                                                 |
+
+### 5.2 `POST /api/v1/scan`
+
+手动触发一轮扫描，窗口与定时扫描相同（见 4.5）。
+
+- 入参：
+
+| 字段      | 来源   | 类型 | 默认      | 含义                                                  |
+| --------- | ------ | ---- | --------- | ----------------------------------------------------- |
+| `force` | 请求体 | bool | `false` | `true` 忽略当天去重文件，强制重扫；仍会写回去重文件 |
+
+> 说明：设计文档中提到的 `dryRun` 参数在本接口当前实现中未接入；如需「只匹配不写库」，请使用 `POST /api/v1/backfill` 的 `dryRun`。
+
+- 出参：统计对象，字段含义见 5.3 表。
+- 已有扫描/补采在执行时返回 409 `SCAN_IN_PROGRESS`。
 
 ```bash
-python dev/mock_agent.py --port 4096 --password s3cret
-# 服务端不配 AGENT_PASSWORD，靠 /testagent/server/auth 自举
-SANDBOX_ID=sbx-demo-001 AGENT_BASE_URL=http://127.0.0.1:4096 \
-MANAGER_BASE_URL=http://127.0.0.1:8091 python -m app.main
-# 日志应出现：已从 /testagent/server/auth 获取 agent 认证凭据（username=opencode）
+curl -X POST http://127.0.0.1:8081/api/v1/scan \
+  -H 'Content-Type: application/json' -d '{"force":true}'
 ```
 
-本项目已按此方式跑通一次完整链路，实测结果：
+### 5.3 `POST /api/v1/backfill`
 
-* 首轮：`listed=4 / analyzed=3 / skippedBusy=1 / matched=3 / submitted=3`，入库返回 `200`，
-  payload 里 `sandboxId=sbx-demo-001`、三个会话明细、`matchTypeCounts`
-  为 `session_state=3 / completed=1 / abnormal=2`（状态规则主判定 + 正则证据）；
-* 次轮：`matched=3 / submitted=0`（去重生效）；
-* 定时器：`SCAN_INTERVAL_SECONDS=60` 时连续两轮 `trigger=schedule` 自动执行；默认配置下
-  `/health` 的 `nextRunAt` 为下一个整点。
+按时间区间补采历史数据。
 
-## 7. 测试
+- 入参：
+
+| 字段          | 来源   | 类型         | 必填 | 含义                                                                |
+| ------------- | ------ | ------------ | ---- | ------------------------------------------------------------------- |
+| `startTime` | 请求体 | string / int | 是   | 补采窗口起点；支持`YYYY-MM-DD HH:MM:SS` 等格式、ISO8601、毫秒整数 |
+| `endTime`   | 请求体 | string / int | 是   | 补采窗口终点；格式同上，必须 ≥`startTime`                        |
+| `dryRun`    | 请求体 | bool         | 否   | 默认`false`；`true` 只匹配不写库、不写去重文件                  |
+
+- 约束：跨度 ≤ `MAX_BACKFILL_HOURS`，超限返回 400 `VALIDATION_ERROR`；与扫描共用锁，冲突返回 409。
+- 出参（统计对象，同时也是 `/api/v1/status` 的 `lastStats` 结构）：
+
+| 字段             | 类型   | 含义                                                            |
+| ---------------- | ------ | --------------------------------------------------------------- |
+| `windowStart`  | string | 规范化后的窗口起点（含）                                        |
+| `windowEnd`    | string | 规范化后的窗口终点（含）                                        |
+| `listed`       | int    | 列表接口按会话 id 去重后返回的会话数                            |
+| `scanned`      | int    | 实际导出并参与匹配的会话数                                      |
+| `skippedDedup` | int    | 因当天已扫且`updated` 未变跳过的会话数；补采恒为 0            |
+| `skippedBusy`  | int    | 会话状态 busy/retry 或导出失败而跳过的会话数                    |
+| `sessionsHit`  | int    | 命中至少一条规则的会话数，即写库行数（`dryRun` 下为预计行数） |
+| `rulesHit`     | int    | 规则命中总次数，等于各会话命中规则数之和                        |
+| `inserted`     | int    | 新增行数（`dryRun` 恒为 0）                                   |
+| `updated`      | int    | 覆盖更新行数（`dryRun` 恒为 0）                               |
+| `failed`       | int    | 写库失败行数                                                    |
+| `durationMs`   | int    | 本次扫描/补采耗时，毫秒                                         |
+
+示例：`{"windowStart":"2026-11-25 00:00:00","windowEnd":"2026-11-25 23:59:59","listed":120,"scanned":118,"skippedDedup":0,"skippedBusy":2,"sessionsHit":7,"rulesHit":9,"inserted":5,"updated":2,"failed":0,"durationMs":4310}`。
+
+### 5.4 `GET /api/v1/rules`
+
+- 入参：无。
+- 出参：
+
+| 字段          | 类型   | 含义                                     |
+| ------------- | ------ | ---------------------------------------- |
+| `count`     | int    | 当前内存规则数（已按沙箱过滤且编译成功） |
+| `sandboxId` | string | 过滤所用沙箱 id                          |
+| `rules`     | array  | 规则对象数组                             |
+
+规则对象字段：
+
+| 字段               | 类型   | 含义                                       |
+| ------------------ | ------ | ------------------------------------------ |
+| `id`             | string | 规则 id（32 位十六进制）                   |
+| `name`           | string | 规则名称                                   |
+| `pattern`        | string | 正则源码                                   |
+| `sandboxIds`     | string | 规则声明的沙箱范围                         |
+| `scheduleIerval` | int    | 规则声明的定时扫描间隔（秒），0 = 未配置   |
+| `enabled`        | bool   | 恒为`true`（只加载启用规则）             |
+| `compiled`       | bool   | 恒为`true`（编译失败的规则不会进入快照） |
+| `compiledAt`     | string | 该快照生效时间                             |
+
+### 5.5 `GET /api/v1/status`
+
+- 入参：无。
+- 出参：
+
+| 字段                     | 类型          | 含义                                                         |
+| ------------------------ | ------------- | ------------------------------------------------------------ |
+| `running`              | bool          | 当前是否有扫描或补采在执行                                   |
+| `scanIntervalSeconds`  | int           | 当前生效的扫描间隔（秒，含 60 秒下限）                       |
+| `scanIntervalRuleId`   | string / null | 触发动态间隔的规则 id（32 位十六进制）；用默认值时为`null` |
+| `scanIntervalRuleName` | string        | 触发动态间隔的规则名；用默认值时为空串                       |
+| `lastScanAt`           | string / null | 上次扫描/补采开始时间                                        |
+| `lastKind`             | string / null | `scheduled` / `manual` / `backfill`                    |
+| `lastStats`            | object / null | 上次统计，结构同 5.3 出参表                                  |
+| `lastError`            | string / null | 上次错误摘要，无错误为`null`                               |
+| `ruleUpdatedAt`        | string / null | 规则上次成功刷新时间                                         |
+
+### 5.6 错误响应
+
+| HTTP | `returnCode` | 场景                                                  |
+| ---- | -------------- | ----------------------------------------------------- |
+| 400  | `BEE0002`    | 必填缺失、JSON 非法、时间格式错误、区间非法或跨度超限 |
+| 404  | `BEE0003`    | 未知接口                                              |
+| 409  | `BEE0005`    | 已有扫描或补采执行中                                  |
+| 502  | `BEE0006`    | agent 接口故障或鉴权失败（errorMsg 给出凭据排查提示） |
+| 500  | `BEE9999`    | 未预期异常                                            |
+
+## 6. 测试
+
+用例文件 `tests/test_collection.py`，覆盖：沙箱过滤（空串全命中/含当前 id/不含跳过/多值含空格）、一个会话命中多条规则只写一行且数组对齐、规则改名后取最新、坐标 `line/column` 与 50 条截断、同日二轮跳过与 `updated` 变化重扫、跨天文件清理、指定区间补采忽略去重文件、时间格式解析与跨度超限、规则拉取失败保留旧快照、会话列表游标翻页与 404 回退、自举 401 时进程凭据兜底、兜底关闭时报错可操作、业务 401 时刷新凭据并重试。
 
 ```bash
-python -m pytest -q
+cd session-collection
+python -m unittest discover -s tests -v
 ```
 
-覆盖：core/kilo 语义的状态判定（纯代码问答=completed 并采集、MessageAbortedError
-=user_abort 不混入 error、APIError=error、unfinished 不采集、工具错误率口径）、
-正则匹配与截断、规则名签名去重与水位线、入库重试与 dry-run、扫描端到端
-（MockTransport）、HTTP 接口、整点对齐调度、agent 鉴权（密码/静态 token/自举/
-401 自动刷新/进程环境变量兜底/旧版 export HTML 回退）、空闲门控与当天窗口、
-session-manager 对接（规则拉取/数据入库/入库失败阻塞水位线）、游标分页覆盖超单页窗口、
-按批入库与逐批推进水位线，共 111 个用例。
+## 7. 遗留说明
 
-## 8. 已知边界 / 后续可扩展
-
-* 状态去重是**单实例**的本地 JSON；多副本部署需要换成 Redis/DB。
-* 分页依赖 core 的 `/experimental/session`（`cursor` + `x-next-cursor`）；若部署的 core
-  版本没有该路由，会回退到普通 `/session` 单页并告警，此时窗口可能未覆盖完整。
-  单窗口会话数超过 `SCAN_MAX_SESSIONS`（默认 500）时本轮只处理最早的 500 条，
-  其余按水位线下一轮继续。
-* 子 agent 会话（`parentID` 非空）目前与主会话一起分析入库；如需只采顶层会话，
-  可在 `scanner.py` 的候选过滤处加一条 `parentID is None`。
-* 入库只带 session 维度指标与命中证据，不传消息正文；需要附录文本时可按 sessionId
-  回查 `GET /session/{id}/export`。
-* **session-manager 对接**：规则默认从 `MANAGER_BASE_URL`（默认
-  `http://127.0.0.1:8090`）的 `GET /api/v1/rules?enabledOnly=true` 读取，
-  `state`（状态规则，core/kilo IdleReason）、`abnormal`/`success`（正则证据）与
-  `threshold`（数据规则）**三类规则同时生效**，拉取失败或三类规则都为空时本轮
-  不命中任何会话，不回退内置规则。命中的会话通过
-  `POST /api/v1/collections` 入库（`evaluation_collect.session_collection`，按
-  sandboxId+sessionId upsert，含 `state_hits` / `metric_hits` 命中详情）。入库失败
-  会阻塞水位线推进，下一轮重试。本地无 TDSQL 时可用
-  `python dev/mock_manager.py --port 8091` 联调。
-* **threshold 数据规则**：pattern 形如 `<指标><运算符><数值>`，如
-  `tool_error_rate>=0.05`、`tool_errors>2`、`retry_count>=1`。可用指标见
-  `app/metric_rules.py: METRIC_FIELDS`（工具错误率/工具错误数/工具调用数/错误数/
-  重试数/耗时/消息数），运算符 `>=` `>` `<=` `<` `==` `!=`。指标计算逻辑按固定
-  数据规范在代码中实现，规则只配置阈值条件；命中写入 `metricHits` 并入库。
-* **sandboxId 为空时不再"盲发"入库请求**：采集侧会直接给出可诊断错误（提示设置
-  `TESTAGENT_CLOUD_SERVICE_ID`）并阻塞水位线，避免 session-manager 返回的 400 被
-  埋在日志里；启动时若未配置，会先尝试从 agent 进程环境变量自动探测（Windows，
-  含 `TESTAGENT_SAP_ID`）。
-* **Windows 连接噪声过滤**：Proactor 事件循环在 keep-alive 连接被对端关闭时抛出的
-  `ConnectionResetError [WinError 10054]` 属于连接销毁阶段的噪声（不影响请求），
-  `app/loopguard.py` 已在启动时装过滤器忽略，其余异常仍正常打印。
+1. 本服务不提供管理页，规则请到 `session-manage` 的 `http://127.0.0.1:8091/` 配置。
+2. 旧版采集服务保留，切换验证后再下线。
+3. 规则停用后历史采集行不删；再次命中时按最新规则集合整体覆盖。
+4. 完整方案、决策与实施计划见 [`../session2-design.md`](../session2-design.md)。

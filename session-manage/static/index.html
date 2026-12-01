@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>采集规则管理 - session-manage</title>
+  <style>
+    :root { color-scheme: light; --bg:#f5f7fa; --card:#fff; --line:#d9dee8; --text:#1f2937; --muted:#6b7280; --primary:#2563eb; --danger:#dc2626; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    header { background:#111827; color:#fff; padding:14px 22px; font-size:16px; }
+    main { max-width:1100px; margin:22px auto; display:grid; grid-template-columns:340px 1fr; gap:18px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+    h2 { margin:0 0 14px; font-size:16px; }
+    label { display:block; margin:10px 0 4px; color:var(--muted); }
+    input, textarea { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:5px; background:#fff; color:var(--text); font:inherit; }
+    textarea { min-height:80px; resize:vertical; font-family:ui-monospace,Consolas,monospace; }
+    button { padding:7px 12px; border:1px solid var(--primary); background:var(--primary); color:#fff; border-radius:5px; cursor:pointer; }
+    button.secondary { background:#fff; color:var(--text); border-color:var(--line); }
+    button.danger { background:#fff; color:var(--danger); border-color:#fca5a5; }
+    .actions { display:flex; gap:8px; margin-top:16px; }
+    table { width:100%; border-collapse:collapse; }
+    th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+    th { color:var(--muted); font-weight:600; }
+    code { font-family:ui-monospace,Consolas,monospace; word-break:break-all; }
+    .tag { display:inline-block; padding:1px 7px; border-radius:10px; background:#e5e7eb; font-size:12px; }
+    .tag.on { background:#dcfce7; color:#166534; }
+    .tag.off { background:#fee2e2; color:#991b1b; }
+    .error { color:var(--danger); margin-top:10px; min-height:20px; }
+    @media (max-width:800px) { main { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+<header>采集规则管理 · session-manage</header>
+<main>
+  <section class="card">
+    <h2 id="formTitle">新建规则</h2>
+    <form id="ruleForm">
+      <input type="hidden" id="ruleId">
+      <label for="name">名称</label>
+      <input id="name" maxlength="128" required>
+      <label for="pattern">正则（Python re）</label>
+      <textarea id="pattern" required placeholder="例如：Traceback \\(most recent call last\\)"></textarea>
+      <label for="description">描述</label>
+      <input id="description" maxlength="512">
+      <label for="sandboxIds">沙箱 ID（逗号分隔，空=全部）</label>
+      <input id="sandboxIds">
+      <label for="scheduleIerval">定时时间间隔（秒，0=默认每小时；需同时填沙箱 ID 才生效）</label>
+      <input id="scheduleIerval" type="number" min="0" max="86400" step="1" value="0">
+      <label><input type="checkbox" id="enabled" checked style="width:auto"> 启用</label>
+      <div class="actions">
+        <button type="submit">保存</button>
+        <button type="button" class="secondary" id="resetBtn">重置</button>
+      </div>
+      <div class="error" id="formError"></div>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>规则列表</h2>
+    <table>
+      <thead><tr><th>ID</th><th>名称 / 正则</th><th>沙箱</th><th>定时间隔</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="ruleRows"><tr><td colspan="6">加载中...</td></tr></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const form = $('ruleForm');
+const formError = $('formError');
+
+function clearForm() {
+  $('ruleId').value = '';
+  $('name').value = '';
+  $('pattern').value = '';
+  $('description').value = '';
+  $('sandboxIds').value = '';
+  $('scheduleIerval').value = '0';
+  $('enabled').checked = true;
+  $('formTitle').textContent = '新建规则';
+  formError.textContent = '';
+}
+
+async function api(path, options = {}) {
+  const opts = Object.assign({ headers: { 'Content-Type': 'application/json' } }, options);
+  const response = await fetch(path, opts);
+  const data = await response.json().catch(() => ({}));
+  if (data.returnCode && data.returnCode !== 'SUC0000') {
+    throw new Error(data.errorMsg || ('错误码 ' + data.returnCode));
+  }
+  if (!response.ok) throw new Error(data.errorMsg || ('HTTP ' + response.status));
+  return data.body || {};
+}
+
+async function loadRules() {
+  try {
+    const body = await api('/api/v1/rules?enabledOnly=false&includeDeleted=false');
+    const tbody = $('ruleRows');
+    tbody.innerHTML = '';
+    if (!body.rules.length) {
+      tbody.innerHTML = '<tr><td colspan="6">暂无规则</td></tr>';
+      return;
+    }
+    for (const rule of body.rules) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${rule.id}</td>
+        <td><strong>${escapeHtml(rule.name)}</strong><br><code>${escapeHtml(rule.pattern)}</code><br><span style="color:#6b7280">${escapeHtml(rule.description || '')}</span></td>
+        <td>${escapeHtml(rule.sandboxIds || '全部')}</td>
+        <td>${rule.scheduleIerval > 0 ? (rule.scheduleIerval + ' 秒' + (rule.sandboxIds ? '' : '（未生效：缺沙箱 ID）')) : '默认（每小时）'}</td>
+        <td><span class="tag ${rule.enabled ? 'on' : 'off'}">${rule.enabled ? '启用' : '停用'}</span></td>
+        <td>
+          <button class="secondary" onclick="editRule('${rule.id}')">编辑</button>
+          <button class="secondary" onclick="toggleRule('${rule.id}', ${!rule.enabled})">${rule.enabled ? '停用' : '启用'}</button>
+          <button class="danger" onclick="deleteRule('${rule.id}')">删除</button>
+        </td>`;
+      tbody.appendChild(tr);
+    }
+  } catch (e) {
+    formError.textContent = e.message;
+  }
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+async function editRule(id) {
+  const body = await api('/api/v1/rules?includeDeleted=false');
+  const rule = body.rules.find(r => r.id === id);
+  if (!rule) return;
+  $('ruleId').value = rule.id;
+  $('name').value = rule.name;
+  $('pattern').value = rule.pattern;
+  $('description').value = rule.description || '';
+  $('sandboxIds').value = rule.sandboxIds || '';
+  $('scheduleIerval').value = rule.scheduleIerval || 0;
+  $('enabled').checked = rule.enabled;
+  $('formTitle').textContent = '编辑规则 #' + rule.id;
+}
+
+async function toggleRule(id, enabled) {
+  try {
+    await api('/api/v1/rules/' + id, { method: 'PUT', body: JSON.stringify({ enabled }) });
+    await loadRules();
+  } catch (e) { alert(e.message); }
+}
+
+async function deleteRule(id) {
+  if (!confirm('确认逻辑删除规则 #' + id + '？')) return;
+  try {
+    await api('/api/v1/rules/' + id, { method: 'DELETE' });
+    await loadRules();
+  } catch (e) { alert(e.message); }
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  formError.textContent = '';
+  const payload = {
+    name: $('name').value,
+    pattern: $('pattern').value,
+    description: $('description').value,
+    sandboxIds: $('sandboxIds').value,
+    scheduleIerval: Number($('scheduleIerval').value || 0),
+    enabled: $('enabled').checked,
+  };
+  const id = $('ruleId').value;
+  try {
+    if (id) {
+      await api('/api/v1/rules/' + id, { method: 'PUT', body: JSON.stringify(payload) });
+    } else {
+      await api('/api/v1/rules', { method: 'POST', body: JSON.stringify(payload) });
+    }
+    clearForm();
+    await loadRules();
+  } catch (e) {
+    formError.textContent = e.message;
+  }
+});
+
+$('resetBtn').addEventListener('click', clearForm);
+window.editRule = editRule;
+window.toggleRule = toggleRule;
+window.deleteRule = deleteRule;
+loadRules();
+</script>
+</body>
+</html>
