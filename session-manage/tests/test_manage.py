@@ -291,7 +291,7 @@ class LikeApiTestCase(ManageTestCase):
         self.assertEqual(data["body"]["likeFlag"], 1)
         self.assertEqual(
             set(data["body"]),
-            {"id", "userId", "traceId", "sessionId", "description", "likeFlag", "createdAt"},
+            {"id", "userId", "traceId", "sessionId", "description", "likeFlag", "createdTime"},
         )
 
         # 同 traceId 再点同一个赞 -> 不修改数据，body 仍是 like 对象本身
@@ -373,8 +373,8 @@ class TdsqlJsonTestCase(ManageTestCase):
             "description": "python字符串匹配",
             "enabled": 1,
             "sandbox_ids": "",
-            "created_at": datetime(2026, 11, 27, 11, 54, 58),
-            "updated_at": datetime(2026, 11, 27, 11, 54, 58),
+            "created_time": datetime(2026, 11, 27, 11, 54, 58),
+            "updated_time": datetime(2026, 11, 27, 11, 54, 58),
             "deleted": 0,
         }
         with patch.object(self.server.runtime.db, "get_rule", return_value=fake):
@@ -391,8 +391,8 @@ class TdsqlJsonTestCase(ManageTestCase):
             )
         self.assertEqual(status, 201)
         self.assertEqual(data["returnCode"], "SUC0000")
-        self.assertEqual(data["body"]["createdAt"], "2026-11-27 11:54:58")
-        self.assertEqual(data["body"]["updatedAt"], "2026-11-27 11:54:58")
+        self.assertEqual(data["body"]["createdTime"], "2026-11-27 11:54:58")
+        self.assertEqual(data["body"]["updatedTime"], "2026-11-27 11:54:58")
 
 
 if __name__ == "__main__":

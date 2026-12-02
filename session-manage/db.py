@@ -143,8 +143,8 @@ class Database:
                   enabled     INTEGER NOT NULL DEFAULT 1,
                   sandbox_ids VARCHAR(1024) NOT NULL DEFAULT '',
                   schedule_iterval INTEGER NOT NULL DEFAULT 0,
-                  created_at  TEXT NOT NULL,
-                  updated_at  TEXT NOT NULL,
+                  created_time  TEXT NOT NULL,
+                  updated_time  TEXT NOT NULL,
                   deleted     INTEGER NOT NULL DEFAULT 0
                 )
                 """,
@@ -159,12 +159,12 @@ class Database:
                   rule_ids      VARCHAR(512) NOT NULL DEFAULT '[]',
                   rule_names    TEXT NOT NULL DEFAULT '[]',
                   match_coords  TEXT NOT NULL DEFAULT '[]',
-                  created_at    TEXT NOT NULL,
-                  updated_at    TEXT NOT NULL,
+                  created_time    TEXT NOT NULL,
+                  updated_time    TEXT NOT NULL,
                   UNIQUE(sandbox_id, session_id)
                 )
                 """,
-                "CREATE INDEX IF NOT EXISTS idx_collection_updated ON session_collection(updated_at)",
+                "CREATE INDEX IF NOT EXISTS idx_collection_updated ON session_collection(updated_time)",
                 """
                 CREATE TABLE IF NOT EXISTS like_message (
                   id          VARCHAR(50) NOT NULL PRIMARY KEY,
@@ -173,11 +173,11 @@ class Database:
                   session_id  VARCHAR(64) NOT NULL DEFAULT '',
                   description VARCHAR(1024) NOT NULL DEFAULT '',
                   like_flag   INTEGER NOT NULL,
-                  created_at  TEXT NOT NULL,
+                  created_time  TEXT NOT NULL,
                   UNIQUE(trace_id)
                 )
                 """,
-                "CREATE INDEX IF NOT EXISTS idx_like_user ON like_message(user_id, created_at)",
+                "CREATE INDEX IF NOT EXISTS idx_like_user ON like_message(user_id, created_time)",
             ]
         else:
             ddl = [
@@ -190,8 +190,8 @@ class Database:
                   `enabled`     TINYINT NOT NULL DEFAULT 1,
                   `sandbox_ids` VARCHAR(1024) NOT NULL DEFAULT '',
                   `schedule_iterval` INT NOT NULL DEFAULT 0,
-                  `created_at`  DATETIME NOT NULL,
-                  `updated_at`  DATETIME NOT NULL,
+                  `created_time`  DATETIME NOT NULL,
+                  `updated_time`  DATETIME NOT NULL,
                   `deleted`     TINYINT NOT NULL DEFAULT 0,
                   PRIMARY KEY (`id`),
                   KEY `idx_rule_active` (`deleted`, `enabled`)
@@ -207,11 +207,11 @@ class Database:
                   `rule_ids`      VARCHAR(512) NOT NULL DEFAULT '[]',
                   `rule_names`    TEXT NOT NULL,
                   `match_coords`  TEXT NOT NULL,
-                  `created_at`    DATETIME NOT NULL,
-                  `updated_at`    DATETIME NOT NULL,
+                  `created_time`    DATETIME NOT NULL,
+                  `updated_time`    DATETIME NOT NULL,
                   PRIMARY KEY (`id`),
                   UNIQUE KEY `uk_sandbox_session` (`sandbox_id`, `session_id`),
-                  KEY `idx_collection_updated` (`updated_at`)
+                  KEY `idx_collection_updated` (`updated_time`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """,
                 """
@@ -222,10 +222,10 @@ class Database:
                   `session_id`  VARCHAR(64) NOT NULL DEFAULT '',
                   `description` VARCHAR(1024) NOT NULL DEFAULT '',
                   `like_flag`   TINYINT NOT NULL COMMENT '1点赞 2点踩',
-                  `created_at`  DATETIME NOT NULL,
+                  `created_time`  DATETIME NOT NULL,
                   PRIMARY KEY (`id`),
                   UNIQUE KEY `uk_like_trace` (`trace_id`),
-                  KEY `idx_like_user` (`user_id`, `created_at`)
+                  KEY `idx_like_user` (`user_id`, `created_time`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """,
             ]
@@ -314,7 +314,7 @@ class Database:
         self.execute(
             """
             INSERT INTO rule (id, name, pattern, description, enabled, sandbox_ids,
-                               schedule_iterval, created_at, updated_at, deleted)
+                               schedule_iterval, created_time, updated_time, deleted)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
             """,
             (
@@ -355,7 +355,7 @@ class Database:
                 value = int(value or 0)
             sets.append(f"{column} = %s")
             params.append(value)
-        sets.append("updated_at = %s")
+        sets.append("updated_time = %s")
         params.append(now_str())
         params.append(rule_id)
         self.execute(f"UPDATE rule SET {', '.join(sets)} WHERE id = %s AND deleted = 0", tuple(params))
@@ -366,7 +366,7 @@ class Database:
         if current is None:
             return None
         if not int(current.get("deleted") or 0):
-            self.execute("UPDATE rule SET deleted = 1, updated_at = %s WHERE id = %s", (now_str(), rule_id))
+            self.execute("UPDATE rule SET deleted = 1, updated_time = %s WHERE id = %s", (now_str(), rule_id))
         return self.get_rule(rule_id)
 
     # ------------------------------------------------------------------ #
@@ -411,7 +411,7 @@ class Database:
                                 """
                                 UPDATE session_collection
                                 SET user_id = %s, session_title = %s, rule_ids = %s,
-                                    rule_names = %s, match_coords = %s, updated_at = %s
+                                    rule_names = %s, match_coords = %s, updated_time = %s
                                 WHERE sandbox_id = %s AND session_id = %s
                                 """
                             ),
@@ -433,7 +433,7 @@ class Database:
                                 """
                                 INSERT INTO session_collection
                                   (id, sandbox_id, user_id, session_id, session_title,
-                                   rule_ids, rule_names, match_coords, created_at, updated_at)
+                                   rule_ids, rule_names, match_coords, created_time, updated_time)
                                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                                 """
                             ),
@@ -476,15 +476,15 @@ class Database:
                 where.append("JSON_CONTAINS(rule_ids, %s)")
                 params.append(json.dumps(rule_id))
         if start_time:
-            where.append("updated_at >= %s")
+            where.append("updated_time >= %s")
             params.append(start_time)
         if end_time:
-            where.append("updated_at <= %s")
+            where.append("updated_time <= %s")
             params.append(end_time)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         total = self.query_one(f"SELECT COUNT(*) AS n FROM session_collection{clause}", tuple(params))["n"]
         rows = self.query_all(
-            f"SELECT * FROM session_collection{clause} ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s",
+            f"SELECT * FROM session_collection{clause} ORDER BY updated_time DESC, id DESC LIMIT %s OFFSET %s",
             (*params, limit, offset),
         )
         return int(total), rows
@@ -526,7 +526,7 @@ class Database:
         self.execute(
             """
             INSERT INTO like_message
-              (id, user_id, trace_id, session_id, description, like_flag, created_at)
+              (id, user_id, trace_id, session_id, description, like_flag, created_time)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
             (new_id(), user_id, trace_id, session_id, description, like_flag, now_str()),

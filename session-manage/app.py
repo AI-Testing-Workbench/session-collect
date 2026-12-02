@@ -90,8 +90,8 @@ def _rule_json(row: dict[str, Any]) -> dict[str, Any]:
         "enabled": bool(row["enabled"]),
         "sandboxIds": row["sandbox_ids"],
         "scheduleIerval": int(row.get("schedule_iterval") or 0),
-        "createdAt": row["created_at"],
-        "updatedAt": row["updated_at"],
+        "createdTime": row["created_time"],
+        "updatedTime": row["updated_time"],
         "deleted": bool(row["deleted"]),
     }
 
@@ -117,8 +117,8 @@ def _collection_json(row: dict[str, Any]) -> dict[str, Any]:
         "ruleIds": load_json("rule_ids"),
         "ruleNames": load_json("rule_names"),
         "matchCoords": load_json("match_coords"),
-        "createdAt": row["created_at"],
-        "updatedAt": row["updated_at"],
+        "createdTime": row["created_time"],
+        "updatedTime": row["updated_time"],
     }
 
 
@@ -130,7 +130,7 @@ def _like_json(row: dict[str, Any]) -> dict[str, Any]:
         "sessionId": row["session_id"],
         "description": row["description"],
         "likeFlag": int(row["like_flag"]),
-        "createdAt": row["created_at"],
+        "createdTime": row["created_time"],
     }
 
 
@@ -361,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
         row = self.runtime.db.delete_rule(rule_id)
         if row is None:
             raise ApiError(404, "NOT_FOUND", f"规则 {rule_id} 不存在")
-        self._send_json(200, ok({"id": rule_id, "deleted": True, "updatedAt": row["updated_at"]}))
+        self._send_json(200, ok({"id": rule_id, "deleted": True, "updatedTime": row["updated_time"]}))
 
     # 点赞 / 点踩：统一走 {returnCode, errorMsg, body}；body 直接是 like 对象（无记录为 null），
     # 成功/失败只由 returnCode 表达，不再塞 changed / message / exists / deleted 等状态字段。
