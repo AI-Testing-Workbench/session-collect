@@ -148,7 +148,7 @@ SQLite 模式下监听 `http://0.0.0.0:8091`，数据库文件默认 `data/manag
 
 ## 4. 数据库设计
 
-### 4.1 `rule` 规则表
+### 4.1 `session_collection_rule` 规则表
 
 | 字段                 | 类型          | 说明                                                                                         |
 | -------------------- | ------------- | -------------------------------------------------------------------------------------------- |
@@ -164,7 +164,7 @@ SQLite 模式下监听 `http://0.0.0.0:8091`，数据库文件默认 `data/manag
 | `deleted`          | TINYINT       | 0 正常 / 1 已逻辑删除                                                                        |
 
 ```sql
-CREATE TABLE IF NOT EXISTS `rule` (
+CREATE TABLE IF NOT EXISTS `session_collection_rule` (
   `id`          varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
   `name`        VARCHAR(128) NOT NULL,
   `pattern`     TEXT         NOT NULL,

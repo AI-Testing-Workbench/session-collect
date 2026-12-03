@@ -135,7 +135,7 @@ class Database:
         if self.driver == "sqlite":
             ddl = [
                 """
-                CREATE TABLE IF NOT EXISTS rule (
+                CREATE TABLE IF NOT EXISTS session_collection_rule (
                   id          VARCHAR(50) NOT NULL PRIMARY KEY,
                   name        VARCHAR(128) NOT NULL,
                   pattern     TEXT NOT NULL,
@@ -148,7 +148,7 @@ class Database:
                   deleted     INTEGER NOT NULL DEFAULT 0
                 )
                 """,
-                "CREATE INDEX IF NOT EXISTS idx_rule_active ON rule(deleted, enabled)",
+                "CREATE INDEX IF NOT EXISTS idx_rule_active ON session_collection_rule(deleted, enabled)",
                 """
                 CREATE TABLE IF NOT EXISTS session_collection (
                   id            VARCHAR(50) NOT NULL PRIMARY KEY,
@@ -182,7 +182,7 @@ class Database:
         else:
             ddl = [
                 """
-                CREATE TABLE IF NOT EXISTS `rule` (
+                CREATE TABLE IF NOT EXISTS `session_collection_rule` (
                   `id`          varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
                   `name`        VARCHAR(128) NOT NULL,
                   `pattern`     TEXT NOT NULL,
@@ -286,7 +286,7 @@ class Database:
                 pass
 
     # ------------------------------------------------------------------ #
-    # rule CRUD
+    # session_collection_rule CRUD
     # ------------------------------------------------------------------ #
     def list_rules(self, *, enabled_only: bool = False, include_deleted: bool = False) -> list[dict[str, Any]]:
         where: list[str] = []
@@ -294,7 +294,7 @@ class Database:
             where.append("deleted = %s")
         if enabled_only:
             where.append("enabled = %s")
-        sql = "SELECT * FROM rule"
+        sql = "SELECT * FROM session_collection_rule"
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id DESC"
@@ -306,14 +306,14 @@ class Database:
         return self.query_all(sql, tuple(params))
 
     def get_rule(self, rule_id: str) -> dict[str, Any] | None:
-        return self.query_one("SELECT * FROM rule WHERE id = %s", (rule_id,))
+        return self.query_one("SELECT * FROM session_collection_rule WHERE id = %s", (rule_id,))
 
     def create_rule(self, data: Mapping[str, Any]) -> dict[str, Any]:
         now = now_str()
         rule_id = new_id()
         self.execute(
             """
-            INSERT INTO rule (id, name, pattern, description, enabled, sandbox_ids,
+            INSERT INTO session_collection_rule (id, name, pattern, description, enabled, sandbox_ids,
                                schedule_iterval, created_time, updated_time, deleted)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
             """,
@@ -358,7 +358,7 @@ class Database:
         sets.append("updated_time = %s")
         params.append(now_str())
         params.append(rule_id)
-        self.execute(f"UPDATE rule SET {', '.join(sets)} WHERE id = %s AND deleted = 0", tuple(params))
+        self.execute(f"UPDATE session_collection_rule SET {', '.join(sets)} WHERE id = %s AND deleted = 0", tuple(params))
         return self.get_rule(rule_id)
 
     def delete_rule(self, rule_id: str) -> dict[str, Any] | None:
@@ -366,7 +366,7 @@ class Database:
         if current is None:
             return None
         if not int(current.get("deleted") or 0):
-            self.execute("UPDATE rule SET deleted = 1, updated_time = %s WHERE id = %s", (now_str(), rule_id))
+            self.execute("UPDATE session_collection_rule SET deleted = 1, updated_time = %s WHERE id = %s", (now_str(), rule_id))
         return self.get_rule(rule_id)
 
     # ------------------------------------------------------------------ #
@@ -490,7 +490,7 @@ class Database:
         return int(total), rows
 
     def collection_counts(self) -> tuple[int, int]:
-        rule_count = int(self.query_one("SELECT COUNT(*) AS n FROM rule WHERE deleted = 0")["n"])
+        rule_count = int(self.query_one("SELECT COUNT(*) AS n FROM session_collection_rule WHERE deleted = 0")["n"])
         collection_count = int(self.query_one("SELECT COUNT(*) AS n FROM session_collection")["n"])
         return rule_count, collection_count
 
