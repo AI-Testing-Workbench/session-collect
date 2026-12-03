@@ -125,6 +125,7 @@ def _collection_json(row: dict[str, Any]) -> dict[str, Any]:
 def _like_json(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": str(row["id"]),
+        "sandboxId": row["sandbox_id"],
         "userId": row["user_id"],
         "traceId": row["trace_id"],
         "sessionId": row["session_id"],
@@ -135,6 +136,7 @@ def _like_json(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_like_payload(body: dict[str, Any]) -> dict[str, Any]:
+    sandbox_id = str(body.get("sandboxId") or "").strip()
     user_id = str(body.get("userId") or "").strip()
     trace_id = str(body.get("traceId") or "").strip()
     session_id = str(body.get("sessionId") or "").strip()
@@ -142,9 +144,11 @@ def _validate_like_payload(body: dict[str, Any]) -> dict[str, Any]:
     description = "" if description is None else str(description)
     if not trace_id:
         raise ApiError(400, "VALIDATION_ERROR", "traceId 必填")
-    if len(trace_id) > 128:
-        raise ApiError(400, "VALIDATION_ERROR", "traceId 长度不能超过 128")
-    if len(user_id) > 64 or len(session_id) > 64 or len(description) > 1024:
+    if len(trace_id) > 50:
+        raise ApiError(400, "VALIDATION_ERROR", "traceId 长度不能超过 50")
+    if len(sandbox_id) > 50:
+        raise ApiError(400, "VALIDATION_ERROR", "sandboxId 长度不能超过 50")
+    if len(user_id) > 50 or len(session_id) > 50 or len(description) > 1024:
         raise ApiError(400, "VALIDATION_ERROR", "userId/sessionId/description 长度超限")
     raw_flag = body.get("likeFlag")
     if isinstance(raw_flag, bool):
@@ -156,6 +160,7 @@ def _validate_like_payload(body: dict[str, Any]) -> dict[str, Any]:
     if like_flag not in (1, 2):
         raise ApiError(400, "VALIDATION_ERROR", "likeFlag 必须是 1（点赞）或 2（点踩）")
     return {
+        "sandbox_id": sandbox_id,
         "user_id": user_id,
         "trace_id": trace_id,
         "session_id": session_id,

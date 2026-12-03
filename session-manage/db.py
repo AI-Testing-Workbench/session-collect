@@ -31,6 +31,21 @@ def dumps_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+# 需要统一列宽的字段。元组：(表名, 列名, 目标列定义, 目标长度)。
+# 单值 id 列统一为 varchar(50)（主键 id 已是 50，无需迁移）；
+# 复数列表字段 rule_ids 扩到 varchar(2000)；sandbox_ids 保持 varchar(1024) 不变。
+_COLUMN_WIDTH_DEFS: tuple[tuple[str, str, str, int], ...] = (
+    ("session_collection", "sandbox_id", "VARCHAR(50) NOT NULL", 50),
+    ("session_collection", "user_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
+    ("session_collection", "session_id", "VARCHAR(50) NOT NULL", 50),
+    ("session_collection", "rule_ids", "VARCHAR(2000) NOT NULL DEFAULT '[]'", 2000),
+    ("like_message", "sandbox_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
+    ("like_message", "user_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
+    ("like_message", "trace_id", "VARCHAR(50) NOT NULL", 50),
+    ("like_message", "session_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
+)
+
+
 def json_safe(value: Any) -> Any:
     """把数据库驱动返回的非 JSON 原生类型转成可序列化值。
 
@@ -152,11 +167,11 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS session_collection (
                   id            VARCHAR(50) NOT NULL PRIMARY KEY,
-                  sandbox_id    VARCHAR(64) NOT NULL,
-                  user_id       VARCHAR(64) NOT NULL DEFAULT '',
-                  session_id    VARCHAR(64) NOT NULL,
+                  sandbox_id    VARCHAR(50) NOT NULL,
+                  user_id       VARCHAR(50) NOT NULL DEFAULT '',
+                  session_id    VARCHAR(50) NOT NULL,
                   session_title VARCHAR(512) NOT NULL DEFAULT '',
-                  rule_ids      VARCHAR(512) NOT NULL DEFAULT '[]',
+                  rule_ids      VARCHAR(2000) NOT NULL DEFAULT '[]',
                   rule_names    TEXT NOT NULL DEFAULT '[]',
                   match_coords  TEXT NOT NULL DEFAULT '[]',
                   created_time    TEXT NOT NULL,
@@ -168,9 +183,10 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS like_message (
                   id          VARCHAR(50) NOT NULL PRIMARY KEY,
-                  user_id     VARCHAR(64) NOT NULL DEFAULT '',
-                  trace_id    VARCHAR(128) NOT NULL,
-                  session_id  VARCHAR(64) NOT NULL DEFAULT '',
+                  sandbox_id  VARCHAR(50) NOT NULL DEFAULT '',
+                  user_id     VARCHAR(50) NOT NULL DEFAULT '',
+                  trace_id    VARCHAR(50) NOT NULL,
+                  session_id  VARCHAR(50) NOT NULL DEFAULT '',
                   description VARCHAR(1024) NOT NULL DEFAULT '',
                   like_flag   INTEGER NOT NULL,
                   created_time  TEXT NOT NULL,
@@ -200,11 +216,11 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS `session_collection` (
                   `id`            varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-                  `sandbox_id`    VARCHAR(64) NOT NULL,
-                  `user_id`       VARCHAR(64) NOT NULL DEFAULT '',
-                  `session_id`    VARCHAR(64) NOT NULL,
+                  `sandbox_id`    VARCHAR(50) NOT NULL,
+                  `user_id`       VARCHAR(50) NOT NULL DEFAULT '',
+                  `session_id`    VARCHAR(50) NOT NULL,
                   `session_title` VARCHAR(512) NOT NULL DEFAULT '',
-                  `rule_ids`      VARCHAR(512) NOT NULL DEFAULT '[]',
+                  `rule_ids`      VARCHAR(2000) NOT NULL DEFAULT '[]',
                   `rule_names`    TEXT NOT NULL,
                   `match_coords`  TEXT NOT NULL,
                   `created_time`    DATETIME NOT NULL,
@@ -217,9 +233,10 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS `like_message` (
                   `id`          varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-                  `user_id`     VARCHAR(64) NOT NULL DEFAULT '',
-                  `trace_id`    VARCHAR(128) NOT NULL,
-                  `session_id`  VARCHAR(64) NOT NULL DEFAULT '',
+                  `sandbox_id`  VARCHAR(50) NOT NULL DEFAULT '',
+                  `user_id`     VARCHAR(50) NOT NULL DEFAULT '',
+                  `trace_id`    VARCHAR(50) NOT NULL,
+                  `session_id`  VARCHAR(50) NOT NULL DEFAULT '',
                   `description` VARCHAR(1024) NOT NULL DEFAULT '',
                   `like_flag`   TINYINT NOT NULL COMMENT '1点赞 2点踩',
                   `created_time`  DATETIME NOT NULL,
@@ -233,9 +250,49 @@ class Database:
             cur = conn.cursor()
             for statement in ddl:
                 cur.execute(statement)
+            self._ensure_like_sandbox_column(cur)
+            self._ensure_column_widths(cur)
             cur.close()
             if self.driver == "sqlite":
                 conn.commit()
+
+    def _table_columns(self, cur: Any, table: str) -> set[str]:
+        """读取表的现有列名，仅用于新增列的兼容补齐。"""
+        if self.driver == "sqlite":
+            cur.execute(f"PRAGMA table_info({table})")
+            return {str(row[1]) for row in cur.fetchall()}
+        cur.execute(f"SHOW COLUMNS FROM `{table}`")
+        return {str(row["Field"]) for row in cur.fetchall()}
+
+    def _ensure_like_sandbox_column(self, cur: Any) -> None:
+        """like_message 新增 sandbox_id：旧表缺列时原位补列，保留原数据。"""
+        if "sandbox_id" in self._table_columns(cur, "like_message"):
+            return
+        cur.execute(
+            "ALTER TABLE like_message ADD COLUMN sandbox_id VARCHAR(50) NOT NULL DEFAULT ''"
+        )
+        logger.info("旧库补列: like_message.sandbox_id")
+
+    def _ensure_column_widths(self, cur: Any) -> None:
+        """统一列宽：单值 id 列 varchar(50)、rule_ids varchar(2000)。
+
+        SQLite 的 VARCHAR 长度不强制（按 TEXT 亲和），跳过即可；
+        TDSQL/MySQL 用 ALTER TABLE MODIFY COLUMN 原位调整，保留原数据。
+        """
+        if self.driver == "sqlite":
+            return
+        for table, column, definition, target in _COLUMN_WIDTH_DEFS:
+            cur.execute(
+                "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+                (table, column),
+            )
+            row = cur.fetchone()
+            length = row["CHARACTER_MAXIMUM_LENGTH"] if row else None
+            if length is not None and int(length) == target:
+                continue
+            cur.execute(f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` {definition}")
+            logger.info("旧库列宽迁移: %s.%s → varchar(%d)", table, column, target)
 
     # ------------------------------------------------------------------ #
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
@@ -508,9 +565,11 @@ class Database:
         session_id: str,
         description: str,
         like_flag: int,
+        sandbox_id: str = "",
     ) -> dict[str, Any]:
         """按 trace_id 幂等点赞/点踩。
 
+        sandbox_id 仅在插入时写入；已存在的记录不因重复点赞而改沙箱。
         已存在且 like_flag 相同 -> 不改数据，直接返回原记录；
         已存在但 like_flag 不同 -> 更新 like_flag（同一条 trace 改判）；
         不存在 -> 插入新记录。
@@ -526,10 +585,10 @@ class Database:
         self.execute(
             """
             INSERT INTO like_message
-              (id, user_id, trace_id, session_id, description, like_flag, created_time)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+              (id, sandbox_id, user_id, trace_id, session_id, description, like_flag, created_time)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (new_id(), user_id, trace_id, session_id, description, like_flag, now_str()),
+            (new_id(), sandbox_id, user_id, trace_id, session_id, description, like_flag, now_str()),
         )
         return self.get_like(trace_id)  # type: ignore[return-value]
 

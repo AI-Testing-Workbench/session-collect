@@ -1,0 +1,5 @@
+{
+  // TestAgent 项目配置
+  // 更多配置选项请参考: https://tscode-gateway.paasuat.cmbchina.cn/help/testagent
+  "$schema": "https://opencode.ai/config.json"
+}

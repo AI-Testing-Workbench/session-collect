@@ -189,11 +189,11 @@ SQLite 差异：`id VARCHAR(50) NOT NULL PRIMARY KEY`（`CHARACTER SET`/`COLLATE
 | 字段              | 类型         | 说明                                                              |
 | ----------------- | ------------ | ----------------------------------------------------------------- |
 | `id`            | varchar(50)  | 32 位十六进制字符串主键                                           |
-| `sandbox_id`    | VARCHAR(64)  | 沙箱 id                                                           |
-| `user_id`       | VARCHAR(64)  | 用户 id                                                           |
-| `session_id`    | VARCHAR(64)  | 会话 id                                                           |
+| `sandbox_id`    | VARCHAR(50)  | 沙箱 id                                                           |
+| `user_id`       | VARCHAR(50)  | 用户 id                                                           |
+| `session_id`    | VARCHAR(50)  | 会话 id                                                           |
 | `session_title` | VARCHAR(512) | 会话标题                                                          |
-| `rule_ids`      | VARCHAR(512) | 命中规则 id 的 JSON 字符串数组：`["<32位hex>","<32位hex>"]`     |
+| `rule_ids`      | VARCHAR(2000)| 命中规则 id 的 JSON 字符串数组：`["<32位hex>","<32位hex>"]`     |
 | `rule_names`    | TEXT         | 命中规则名称的 JSON 数组：`["异常堆栈","超时"]`                 |
 | `match_coords`  | TEXT         | 命中坐标的 JSON 数组：`[{"ruleId":"<32位hex>","coords":[...]}]` |
 | `created_time`  | DATETIME     | 首次写入时间                                                      |
@@ -206,11 +206,11 @@ SQLite 差异：`id VARCHAR(50) NOT NULL PRIMARY KEY`（`CHARACTER SET`/`COLLATE
 ```sql
 CREATE TABLE IF NOT EXISTS `session_collection` (
   `id`            varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-  `sandbox_id`    VARCHAR(64)  NOT NULL,
-  `user_id`       VARCHAR(64)  NOT NULL DEFAULT '',
-  `session_id`    VARCHAR(64)  NOT NULL,
+  `sandbox_id`    VARCHAR(50)  NOT NULL,
+  `user_id`       VARCHAR(50)  NOT NULL DEFAULT '',
+  `session_id`    VARCHAR(50)  NOT NULL,
   `session_title` VARCHAR(512) NOT NULL DEFAULT '',
-  `rule_ids`      VARCHAR(512) NOT NULL DEFAULT '[]',
+  `rule_ids`      VARCHAR(2000) NOT NULL DEFAULT '[]',
   `rule_names`    TEXT         NOT NULL,
   `match_coords`  TEXT         NOT NULL,
   `created_time`    DATETIME     NOT NULL,
@@ -269,9 +269,10 @@ CREATE TABLE IF NOT EXISTS `session_collection` (
 | 字段             | 类型          | 说明                                                 |
 | ---------------- | ------------- | ---------------------------------------------------- |
 | `id`           | varchar(50)   | 32 位十六进制字符串主键                              |
-| `user_id`      | VARCHAR(64)   | 用户 id                                              |
-| `trace_id`     | VARCHAR(128)  | 追踪 id，**唯一键**（一条 trace 至多一条记录） |
-| `session_id`   | VARCHAR(64)   | 会话 id                                              |
+| `sandbox_id`   | VARCHAR(50)   | 沙箱 id，默认空字符串                                |
+| `user_id`      | VARCHAR(50)   | 用户 id                                              |
+| `trace_id`     | VARCHAR(50)   | 追踪 id，**唯一键**（一条 trace 至多一条记录）  |
+| `session_id`   | VARCHAR(50)   | 会话 id                                              |
 | `description`  | VARCHAR(1024) | 说明                                                 |
 | `like_flag`    | TINYINT       | 1 点赞 / 2 点踩                                      |
 | `created_time` | DATETIME      | 记录创建时间                                         |
@@ -279,9 +280,10 @@ CREATE TABLE IF NOT EXISTS `session_collection` (
 ```sql
 CREATE TABLE IF NOT EXISTS `like_message` (
   `id`          varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-  `user_id`     VARCHAR(64) NOT NULL DEFAULT '',
-  `trace_id`    VARCHAR(128) NOT NULL,
-  `session_id`  VARCHAR(64) NOT NULL DEFAULT '',
+  `sandbox_id`  VARCHAR(50) NOT NULL DEFAULT '',
+  `user_id`     VARCHAR(50) NOT NULL DEFAULT '',
+  `trace_id`    VARCHAR(50) NOT NULL,
+  `session_id`  VARCHAR(50) NOT NULL DEFAULT '',
   `description` VARCHAR(1024) NOT NULL DEFAULT '',
   `like_flag`   TINYINT NOT NULL COMMENT '1点赞 2点踩',
   `created_time`  DATETIME NOT NULL,
@@ -291,7 +293,11 @@ CREATE TABLE IF NOT EXISTS `like_message` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
-写入语义（`POST /api/v1/message/like`）：先按 `trace_id` 查询；存在且 `like_flag` 相同则**不修改数据**，存在但 `like_flag` 不同则更新同一行；不存在才插入。三种情况的响应都是 `returnCode=SUC0000`、`body` 为 like 对象本身。取消（`DELETE /api/v1/message/like?traceId=...`）直接物理删除该行，数据已不存在，`body` 恒为 `null`。
+旧库若已有 `like_message` 表但没有 `sandbox_id`，启动时 `init_schema()` 会自动补列（`VARCHAR(50) NOT NULL DEFAULT ''`），原有数据保留。
+
+**列宽约定**：单值 id 列统一为 `VARCHAR(50)`（`id`、`sandbox_id`、`user_id`、`session_id`、`trace_id`）；复数列表字段 `rule_ids` 为 `VARCHAR(2000)`，`sandbox_ids` 保持 `VARCHAR(1024)`；非 id 字段（`name`、`description`、`session_title` 等）长度保持不变。启动时 `init_schema()` 会对 TDSQL 旧库执行 `ALTER TABLE MODIFY COLUMN` 把上述列原位调整到目标长度（SQLite 的 VARCHAR 长度不强制，仅按 DDL 声明），原有数据保留。
+
+写入语义（`POST /api/v1/message/like`）：先按 `trace_id` 查询；存在且 `like_flag` 相同则**不修改数据**（包括 `sandbox_id` 也不会被覆盖），存在但 `like_flag` 不同则只更新 `like_flag`；不存在才插入，此时写入请求中的 `sandbox_id`（默认空字符串）。三种情况的响应都是 `returnCode=SUC0000`、`body` 为 like 对象本身。取消（`DELETE /api/v1/message/like?traceId=...`）直接物理删除该行，数据已不存在，`body` 恒为 `null`。
 
 ## 5. 规则管理页
 
@@ -500,19 +506,21 @@ curl 'http://127.0.0.1:8091/api/v1/collections?sessionId=ses_xxx&limit=10'
 
 - 请求体：
 
-| 字段            | 必填 | 类型   | 说明               |
-| --------------- | ---- | ------ | ------------------ |
-| `userId`      | 否   | string | 用户 id            |
-| `traceId`     | 是   | string | 唯一键，长度 ≤128 |
-| `sessionId`   | 否   | string | 会话 id            |
-| `description` | 否   | string | 说明，长度 ≤1024  |
-| `likeFlag`    | 是   | int    | 1 点赞 / 2 点踩    |
+| 字段            | 必填 | 类型   | 说明                       |
+| --------------- | ---- | ------ | -------------------------- |
+| `sandboxId`   | 否   | string | 沙箱 id，长度 ≤50，默认空  |
+| `userId`      | 否   | string | 用户 id                    |
+| `traceId`     | 是   | string | 唯一键，长度 ≤50           |
+| `sessionId`   | 否   | string | 会话 id                    |
+| `description` | 否   | string | 说明，长度 ≤1024           |
+| `likeFlag`    | 是   | int    | 1 点赞 / 2 点踩            |
 
 - 出参 `body`：直接是 like 对象（`body` 内只有下表字段，没有 `changed` / `message` / `like` 等嵌套或状态判断）。
 
 | 字段            | 类型   | 说明                 |
 | --------------- | ------ | -------------------- |
 | `id`          | string | 32 位十六进制记录 id |
+| `sandboxId`   | string | 沙箱 id，默认空      |
 | `userId`      | string | 用户 id              |
 | `traceId`     | string | 唯一键               |
 | `sessionId`   | string | 会话 id              |
