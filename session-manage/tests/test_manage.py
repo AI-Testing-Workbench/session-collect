@@ -538,5 +538,29 @@ class TdsqlJsonTestCase(ManageTestCase):
         self.assertEqual(data["body"]["updatedTime"], "2026-11-27 11:54:58")
 
 
+class SchemaInitTestCase(unittest.TestCase):
+    """建表策略：仅 SQLite 自动建表，TDSQL 完全交给人工。"""
+
+    def test_tdsql_skips_all_ddl(self) -> None:
+        from unittest.mock import MagicMock
+
+        settings = Settings(
+            db_driver="tdsql",
+            tdsql_host="h",
+            tdsql_user="u",
+            tdsql_database="d",
+        )
+        fake_cursor = MagicMock()
+        fake_conn = MagicMock()
+        fake_conn.cursor.return_value = fake_cursor
+        cm = MagicMock()
+        cm.__enter__.return_value = fake_conn
+        with patch.object(Database, "_connect", return_value=MagicMock()), patch.object(
+            Database, "connection", return_value=cm
+        ):
+            Database(settings)
+        fake_cursor.execute.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

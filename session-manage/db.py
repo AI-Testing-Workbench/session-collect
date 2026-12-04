@@ -31,21 +31,6 @@ def dumps_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-# 需要统一列宽的字段。元组：(表名, 列名, 目标列定义, 目标长度)。
-# 单值 id 列统一为 varchar(50)（主键 id 已是 50，无需迁移）；
-# 复数列表字段 rule_ids 扩到 varchar(2000)；sandbox_ids 保持 varchar(1024) 不变。
-_COLUMN_WIDTH_DEFS: tuple[tuple[str, str, str, int], ...] = (
-    ("session_collection", "sandbox_id", "VARCHAR(50) NOT NULL", 50),
-    ("session_collection", "user_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
-    ("session_collection", "session_id", "VARCHAR(50) NOT NULL", 50),
-    ("session_collection", "rule_ids", "VARCHAR(2000) NOT NULL DEFAULT '[]'", 2000),
-    ("like_message", "sandbox_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
-    ("like_message", "user_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
-    ("like_message", "trace_id", "VARCHAR(50) NOT NULL", 50),
-    ("like_message", "session_id", "VARCHAR(50) NOT NULL DEFAULT ''", 50),
-)
-
-
 def json_safe(value: Any) -> Any:
     """把数据库驱动返回的非 JSON 原生类型转成可序列化值。
 
@@ -147,114 +132,65 @@ class Database:
 
     # ------------------------------------------------------------------ #
     def init_schema(self) -> None:
-        if self.driver == "sqlite":
-            ddl = [
-                """
-                CREATE TABLE IF NOT EXISTS session_collection_rule (
-                  id          VARCHAR(50) NOT NULL PRIMARY KEY,
-                  name        VARCHAR(128) NOT NULL,
-                  pattern     TEXT NOT NULL,
-                  description VARCHAR(512) NOT NULL DEFAULT '',
-                  enabled     INTEGER NOT NULL DEFAULT 1,
-                  sandbox_ids VARCHAR(1024) NOT NULL DEFAULT '',
-                  schedule_iterval INTEGER NOT NULL DEFAULT 0,
-                  created_time  TEXT NOT NULL,
-                  updated_time  TEXT NOT NULL,
-                  deleted     INTEGER NOT NULL DEFAULT 0
-                )
-                """,
-                "CREATE INDEX IF NOT EXISTS idx_rule_active ON session_collection_rule(deleted, enabled)",
-                """
-                CREATE TABLE IF NOT EXISTS session_collection (
-                  id            VARCHAR(50) NOT NULL PRIMARY KEY,
-                  sandbox_id    VARCHAR(50) NOT NULL,
-                  user_id       VARCHAR(50) NOT NULL DEFAULT '',
-                  session_id    VARCHAR(50) NOT NULL,
-                  session_title VARCHAR(512) NOT NULL DEFAULT '',
-                  rule_ids      VARCHAR(2000) NOT NULL DEFAULT '[]',
-                  rule_names    TEXT NOT NULL DEFAULT '[]',
-                  match_coords  TEXT NOT NULL DEFAULT '[]',
-                  created_time    TEXT NOT NULL,
-                  updated_time    TEXT NOT NULL,
-                  UNIQUE(sandbox_id, session_id)
-                )
-                """,
-                "CREATE INDEX IF NOT EXISTS idx_collection_updated ON session_collection(updated_time)",
-                """
-                CREATE TABLE IF NOT EXISTS like_message (
-                  id          VARCHAR(50) NOT NULL PRIMARY KEY,
-                  sandbox_id  VARCHAR(50) NOT NULL DEFAULT '',
-                  user_id     VARCHAR(50) NOT NULL DEFAULT '',
-                  trace_id    VARCHAR(50) NOT NULL,
-                  session_id  VARCHAR(50) NOT NULL DEFAULT '',
-                  description VARCHAR(1024) NOT NULL DEFAULT '',
-                  like_flag   INTEGER NOT NULL,
-                  created_time  TEXT NOT NULL,
-                  UNIQUE(trace_id)
-                )
-                """,
-                "CREATE INDEX IF NOT EXISTS idx_like_user ON like_message(user_id, created_time)",
-            ]
-        else:
-            ddl = [
-                """
-                CREATE TABLE IF NOT EXISTS `session_collection_rule` (
-                  `id`          varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-                  `name`        VARCHAR(128) NOT NULL,
-                  `pattern`     TEXT NOT NULL,
-                  `description` VARCHAR(512) NOT NULL DEFAULT '',
-                  `enabled`     TINYINT NOT NULL DEFAULT 1,
-                  `sandbox_ids` VARCHAR(1024) NOT NULL DEFAULT '',
-                  `schedule_iterval` INT NOT NULL DEFAULT 0,
-                  `created_time`  DATETIME NOT NULL,
-                  `updated_time`  DATETIME NOT NULL,
-                  `deleted`     TINYINT NOT NULL DEFAULT 0,
-                  PRIMARY KEY (`id`),
-                  KEY `idx_rule_active` (`deleted`, `enabled`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS `session_collection` (
-                  `id`            varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-                  `sandbox_id`    VARCHAR(50) NOT NULL,
-                  `user_id`       VARCHAR(50) NOT NULL DEFAULT '',
-                  `session_id`    VARCHAR(50) NOT NULL,
-                  `session_title` VARCHAR(512) NOT NULL DEFAULT '',
-                  `rule_ids`      VARCHAR(2000) NOT NULL DEFAULT '[]',
-                  `rule_names`    TEXT NOT NULL,
-                  `match_coords`  TEXT NOT NULL,
-                  `created_time`    DATETIME NOT NULL,
-                  `updated_time`    DATETIME NOT NULL,
-                  PRIMARY KEY (`id`),
-                  UNIQUE KEY `uk_sandbox_session` (`sandbox_id`, `session_id`),
-                  KEY `idx_collection_updated` (`updated_time`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS `like_message` (
-                  `id`          varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'id',
-                  `sandbox_id`  VARCHAR(50) NOT NULL DEFAULT '',
-                  `user_id`     VARCHAR(50) NOT NULL DEFAULT '',
-                  `trace_id`    VARCHAR(50) NOT NULL,
-                  `session_id`  VARCHAR(50) NOT NULL DEFAULT '',
-                  `description` VARCHAR(1024) NOT NULL DEFAULT '',
-                  `like_flag`   TINYINT NOT NULL COMMENT '1点赞 2点踩',
-                  `created_time`  DATETIME NOT NULL,
-                  PRIMARY KEY (`id`),
-                  UNIQUE KEY `uk_like_trace` (`trace_id`),
-                  KEY `idx_like_user` (`user_id`, `created_time`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-                """,
-            ]
+        # 仅 SQLite 由程序自动建表；TDSQL 表结构一律由人工提前创建，
+        # 程序不做任何 CREATE TABLE / ALTER TABLE，避免误改线上表结构。
+        if self.driver != "sqlite":
+            logger.info("TDSQL 模式跳过自动建表，表结构请人工创建")
+            return
+        ddl = [
+            """
+            CREATE TABLE IF NOT EXISTS session_collection_rule (
+              id          VARCHAR(50) NOT NULL PRIMARY KEY,
+              name        VARCHAR(128) NOT NULL,
+              pattern     TEXT NOT NULL,
+              description VARCHAR(512) NOT NULL DEFAULT '',
+              enabled     INTEGER NOT NULL DEFAULT 1,
+              sandbox_ids VARCHAR(1024) NOT NULL DEFAULT '',
+              schedule_iterval INTEGER NOT NULL DEFAULT 0,
+              created_time  TEXT NOT NULL,
+              updated_time  TEXT NOT NULL,
+              deleted     INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_rule_active ON session_collection_rule(deleted, enabled)",
+            """
+            CREATE TABLE IF NOT EXISTS session_collection (
+              id            VARCHAR(50) NOT NULL PRIMARY KEY,
+              sandbox_id    VARCHAR(50) NOT NULL,
+              user_id       VARCHAR(50) NOT NULL DEFAULT '',
+              session_id    VARCHAR(50) NOT NULL,
+              session_title VARCHAR(512) NOT NULL DEFAULT '',
+              rule_ids      VARCHAR(2000) NOT NULL DEFAULT '[]',
+              rule_names    TEXT NOT NULL DEFAULT '[]',
+              match_coords  TEXT NOT NULL DEFAULT '[]',
+              created_time    TEXT NOT NULL,
+              updated_time    TEXT NOT NULL,
+              UNIQUE(sandbox_id, session_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_collection_updated ON session_collection(updated_time)",
+            """
+            CREATE TABLE IF NOT EXISTS like_message (
+              id          VARCHAR(50) NOT NULL PRIMARY KEY,
+              sandbox_id  VARCHAR(50) NOT NULL DEFAULT '',
+              user_id     VARCHAR(50) NOT NULL DEFAULT '',
+              trace_id    VARCHAR(50) NOT NULL,
+              session_id  VARCHAR(50) NOT NULL DEFAULT '',
+              description VARCHAR(1024) NOT NULL DEFAULT '',
+              like_flag   INTEGER NOT NULL,
+              created_time  TEXT NOT NULL,
+              UNIQUE(trace_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_like_user ON like_message(user_id, created_time)",
+        ]
         with self.connection() as conn:
             cur = conn.cursor()
             for statement in ddl:
                 cur.execute(statement)
             self._ensure_like_sandbox_column(cur)
-            self._ensure_column_widths(cur)
             cur.close()
-            if self.driver == "sqlite":
-                conn.commit()
+            conn.commit()
 
     def _table_columns(self, cur: Any, table: str) -> set[str]:
         """读取表的现有列名，仅用于新增列的兼容补齐。"""
@@ -272,27 +208,6 @@ class Database:
             "ALTER TABLE like_message ADD COLUMN sandbox_id VARCHAR(50) NOT NULL DEFAULT ''"
         )
         logger.info("旧库补列: like_message.sandbox_id")
-
-    def _ensure_column_widths(self, cur: Any) -> None:
-        """统一列宽：单值 id 列 varchar(50)、rule_ids varchar(2000)。
-
-        SQLite 的 VARCHAR 长度不强制（按 TEXT 亲和），跳过即可；
-        TDSQL/MySQL 用 ALTER TABLE MODIFY COLUMN 原位调整，保留原数据。
-        """
-        if self.driver == "sqlite":
-            return
-        for table, column, definition, target in _COLUMN_WIDTH_DEFS:
-            cur.execute(
-                "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s",
-                (table, column),
-            )
-            row = cur.fetchone()
-            length = row["CHARACTER_MAXIMUM_LENGTH"] if row else None
-            if length is not None and int(length) == target:
-                continue
-            cur.execute(f"ALTER TABLE `{table}` MODIFY COLUMN `{column}` {definition}")
-            logger.info("旧库列宽迁移: %s.%s → varchar(%d)", table, column, target)
 
     # ------------------------------------------------------------------ #
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:

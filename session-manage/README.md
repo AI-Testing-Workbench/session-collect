@@ -186,18 +186,18 @@ SQLite 差异：`id VARCHAR(50) NOT NULL PRIMARY KEY`（`CHARACTER SET`/`COLLATE
 
 ### 4.2 `session_collection` 采集结果表（一个 session 一行）
 
-| 字段              | 类型         | 说明                                                              |
-| ----------------- | ------------ | ----------------------------------------------------------------- |
-| `id`            | varchar(50)  | 32 位十六进制字符串主键                                           |
-| `sandbox_id`    | VARCHAR(50)  | 沙箱 id                                                           |
-| `user_id`       | VARCHAR(50)  | 用户 id                                                           |
-| `session_id`    | VARCHAR(50)  | 会话 id                                                           |
-| `session_title` | VARCHAR(512) | 会话标题                                                          |
-| `rule_ids`      | VARCHAR(2000)| 命中规则 id 的 JSON 字符串数组：`["<32位hex>","<32位hex>"]`     |
-| `rule_names`    | TEXT         | 命中规则名称的 JSON 数组：`["异常堆栈","超时"]`                 |
-| `match_coords`  | TEXT         | 命中坐标的 JSON 数组：`[{"ruleId":"<32位hex>","coords":[...]}]` |
-| `created_time`  | DATETIME     | 首次写入时间                                                      |
-| `updated_time`  | DATETIME     | 最后一次覆盖时间（重扫/补采刷新）                                 |
+| 字段              | 类型          | 说明                                                              |
+| ----------------- | ------------- | ----------------------------------------------------------------- |
+| `id`            | varchar(50)   | 32 位十六进制字符串主键                                           |
+| `sandbox_id`    | VARCHAR(50)   | 沙箱 id                                                           |
+| `user_id`       | VARCHAR(50)   | 用户 id                                                           |
+| `session_id`    | VARCHAR(50)   | 会话 id                                                           |
+| `session_title` | VARCHAR(512)  | 会话标题                                                          |
+| `rule_ids`      | VARCHAR(2000) | 命中规则 id 的 JSON 字符串数组：`["<32位hex>","<32位hex>"]`     |
+| `rule_names`    | TEXT          | 命中规则名称的 JSON 数组：`["异常堆栈","超时"]`                 |
+| `match_coords`  | TEXT          | 命中坐标的 JSON 数组：`[{"ruleId":"<32位hex>","coords":[...]}]` |
+| `created_time`  | DATETIME      | 首次写入时间                                                      |
+| `updated_time`  | DATETIME      | 最后一次覆盖时间（重扫/补采刷新）                                 |
 
 唯一键：`(sandbox_id, session_id)`；索引：`updated_time`。
 
@@ -271,7 +271,7 @@ CREATE TABLE IF NOT EXISTS `session_collection` (
 | `id`           | varchar(50)   | 32 位十六进制字符串主键                              |
 | `sandbox_id`   | VARCHAR(50)   | 沙箱 id，默认空字符串                                |
 | `user_id`      | VARCHAR(50)   | 用户 id                                              |
-| `trace_id`     | VARCHAR(50)   | 追踪 id，**唯一键**（一条 trace 至多一条记录）  |
+| `trace_id`     | VARCHAR(50)   | 追踪 id，**唯一键**（一条 trace 至多一条记录） |
 | `session_id`   | VARCHAR(50)   | 会话 id                                              |
 | `description`  | VARCHAR(1024) | 说明                                                 |
 | `like_flag`    | TINYINT       | 1 点赞 / 2 点踩                                      |
@@ -293,9 +293,9 @@ CREATE TABLE IF NOT EXISTS `like_message` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
-旧库若已有 `like_message` 表但没有 `sandbox_id`，启动时 `init_schema()` 会自动补列（`VARCHAR(50) NOT NULL DEFAULT ''`），原有数据保留。
+SQLite 旧库若已有 `like_message` 表但没有 `sandbox_id`，启动时 `init_schema()` 会自动补列（`VARCHAR(50) NOT NULL DEFAULT ''`），原有数据保留。此补列仅发生在 SQLite；TDSQL 不自动补列，需人工维护表结构。
 
-**列宽约定**：单值 id 列统一为 `VARCHAR(50)`（`id`、`sandbox_id`、`user_id`、`session_id`、`trace_id`）；复数列表字段 `rule_ids` 为 `VARCHAR(2000)`，`sandbox_ids` 保持 `VARCHAR(1024)`；非 id 字段（`name`、`description`、`session_title` 等）长度保持不变。启动时 `init_schema()` 会对 TDSQL 旧库执行 `ALTER TABLE MODIFY COLUMN` 把上述列原位调整到目标长度（SQLite 的 VARCHAR 长度不强制，仅按 DDL 声明），原有数据保留。
+**列宽约定**：单值 id 列统一为 `VARCHAR(50)`（`id`、`sandbox_id`、`user_id`、`session_id`、`trace_id`）；复数列表字段 `rule_ids` 为 `VARCHAR(2000)`，`sandbox_ids` 保持 `VARCHAR(1024)`；非 id 字段（`name`、`description`、`session_title` 等）长度保持不变。TDSQL 表结构一律人工按上述 DDL 创建与维护，程序不执行任何 `CREATE TABLE` / `ALTER TABLE`；SQLite 的 VARCHAR 长度不强制，仅按 DDL 声明。
 
 写入语义（`POST /api/v1/message/like`）：先按 `trace_id` 查询；存在且 `like_flag` 相同则**不修改数据**（包括 `sandbox_id` 也不会被覆盖），存在但 `like_flag` 不同则只更新 `like_flag`；不存在才插入，此时写入请求中的 `sandbox_id`（默认空字符串）。三种情况的响应都是 `returnCode=SUC0000`、`body` 为 like 对象本身。取消（`DELETE /api/v1/message/like?traceId=...`）直接物理删除该行，数据已不存在，`body` 恒为 `null`。
 
@@ -508,11 +508,11 @@ curl 'http://127.0.0.1:8091/api/v1/collections?sessionId=ses_xxx&limit=10'
 
 | 字段            | 必填 | 类型   | 说明                       |
 | --------------- | ---- | ------ | -------------------------- |
-| `sandboxId`   | 否   | string | 沙箱 id，长度 ≤50，默认空  |
+| `sandboxId`   | 否   | string | 沙箱 id，长度 ≤50，默认空 |
 | `userId`      | 否   | string | 用户 id                    |
-| `traceId`     | 是   | string | 唯一键，长度 ≤50           |
+| `traceId`     | 是   | string | 唯一键，长度 ≤50          |
 | `sessionId`   | 否   | string | 会话 id                    |
-| `description` | 否   | string | 说明，长度 ≤1024           |
+| `description` | 否   | string | 说明，长度 ≤1024          |
 | `likeFlag`    | 是   | int    | 1 点赞 / 2 点踩            |
 
 - 出参 `body`：直接是 like 对象（`body` 内只有下表字段，没有 `changed` / `message` / `like` 等嵌套或状态判断）。
@@ -565,7 +565,7 @@ curl 'http://127.0.0.1:8091/api/v1/collections?sessionId=ses_xxx&limit=10'
 - **跨后端类型规范化**：TDSQL 的 `DATETIME`/`DATE`/`DECIMAL` 经 pymysql 读成 `datetime`/`date`/`Decimal`，SQLite 则是字符串/整数。`db.py` 的 `normalize_row()` 在 `query_one/query_all` 统一转成 `YYYY-MM-DD HH:MM:SS` 字符串（Decimal → 字符串、bytes → UTF-8）；`app.py` 的 `_send_json()` 再用 `default=str` 兜底。因此新建规则、规则列表、collections 查询在 TDSQL 下不会再报 `Object of type datetime is not JSON serializable`。
 - 正则入库即编译校验，非法正则不会进入规则表，避免采集端运行期回溯/编译失败。
 - 规则删除是逻辑删除：已删除规则不会被 `GET /api/v1/rules` 默认返回，也不会被采集端加载。
-- 服务启动即执行 DDL（`CREATE TABLE IF NOT EXISTS`），无需手工建库建表；旧库数据不迁移，含旧时间列名的库需按新 DDL 重建。
+- **建表策略**：仅 SQLite 在启动时执行 DDL（`CREATE TABLE IF NOT EXISTS`）自动建表，无需手工建库；TDSQL 不由程序建表，表结构（含索引）须人工按 §4 的 DDL 提前创建，程序不做任何 `CREATE TABLE` / `ALTER TABLE`，避免误改线上表结构。旧库数据不迁移，含旧时间列名的库需按新 DDL 重建。
 
 ## 8. 测试
 
