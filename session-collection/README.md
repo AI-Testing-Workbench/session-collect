@@ -117,8 +117,10 @@ python app.py
 | `MAX_COORDS_PER_RULE`          | `50`                          | 单规则单会话坐标上限                                                                   |
 | `STORE_BATCH_SIZE`             | `200`                         | 写库批大小                                                                             |
 | `MAX_BACKFILL_HOURS`           | `168`                         | 补采最大跨度（小时）                                                                   |
-| `SCAN_USER_TEXT`               | `false`                       | 是否扫描 user 消息正文                                                                 |
-| `SCAN_REASONING`               | `false`                       | 是否扫描 reasoning 片段                                                                |
+| `SCAN_USER_TEXT`               | `true`                        | 是否扫描 user 消息正文                                                                 |
+| `SCAN_REASONING`               | `true`                        | 是否扫描 reasoning 片段                                                                |
+| `SCAN_TOOL_INPUT`              | `true`                        | 是否扫描 tool 的输入参数（`state.input`）                                              |
+| `SCAN_SYNTHETIC`               | `true`                        | 是否扫描 `synthetic: true` 的文本片段（摘要等系统合成内容）                           |
 | `DEDUP_BY_UPDATED`             | `true`                        | 去重是否比较会话`updated`；false 则严格按 id                                         |
 | `STATE_DIR`                    | `data`                        | 去重文件根目录，实际文件在`STATE_DIR/scanned/`                                       |
 
@@ -189,15 +191,16 @@ python app.py
 
 扫描字段白名单（顺序固定，保证坐标稳定）：
 
-| `field`          | 取材位置                                              | 默认                     |
-| ------------------ | ----------------------------------------------------- | ------------------------ |
-| `info.title`     | `archive.info.title`                                | 开                       |
-| `message.error`  | `message.info.error` 序列化文本                     | 开                       |
-| `part.text`      | `part.text`（`type=text`，非 user、非 synthetic） | 开                       |
-| `tool.output`    | `part.state.output`（`type=tool`）                | 开                       |
-| `tool.error`     | `part.state.error`                                  | 开                       |
-| `part.reasoning` | `part.text`（`type=reasoning`）                   | 关（`SCAN_REASONING`） |
-| `user.text`      | `part.text`（`role=user`）                        | 关（`SCAN_USER_TEXT`） |
+| `field`          | 取材位置                                              | 默认                       |
+| ------------------ | ----------------------------------------------------- | -------------------------- |
+| `info.title`     | `archive.info.title`                                | 开                         |
+| `message.error`  | `message.info.error` 序列化文本                     | 开                         |
+| `part.text`      | `part.text`（`type=text`，非 user）              | 开                         |
+| `tool.input`     | `part.state.input`（`type=tool`，序列化为文本）    | 开（`SCAN_TOOL_INPUT`）   |
+| `tool.output`    | `part.state.output`（`type=tool`）                | 开                         |
+| `tool.error`     | `part.state.error`                                  | 开                         |
+| `part.reasoning` | `part.text`（`type=reasoning`）                   | 开（`SCAN_REASONING`）    |
+| `user.text`      | `part.text`（`role=user`）                        | 开（`SCAN_USER_TEXT`）    |
 
 单规则单会话坐标上限 `MAX_COORDS_PER_RULE=50`，超出截断。
 

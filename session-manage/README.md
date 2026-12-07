@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS `session_collection` (
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `ruleId`                 | 外层：对应哪条规则                                                                                                                       |
 | `coords`                 | 外层：该规则在本会话的全部命中                                                                                                           |
-| `field`                  | 扫描字段枚举：`info.title` / `message.error` / `part.text` / `tool.output` / `tool.error` / `part.reasoning` / `user.text` |
+| `field`                  | 扫描字段枚举：`info.title` / `message.error` / `part.text` / `tool.input` / `tool.output` / `tool.error` / `part.reasoning` / `user.text` |
 | `messageId` / `partId` | 定位消息/片段；标题级为`null`                                                                                                          |
 | `role`                   | `user` / `assistant`；标题级为 `null`                                                                                              |
 | `start` / `end`        | 字段原始文本内的字符偏移，左闭右开                                                                                                       |

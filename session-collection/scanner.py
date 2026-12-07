@@ -287,7 +287,7 @@ class Scanner:
 # 采集参数说明（日志可读性）
 # ---------------------------------------------------------------------- #
 def describe_run_params(kind: str, force: bool, dry_run: bool, ignore_dedup: bool) -> list[str]:
-    """把 kind / 窗口 / 三个开关的含义逐项拆成单行，逐条记录，避免多行日志被拆开重排。"""
+    """把 kind / 窗口 / 三个开关 / 扫描字段的含义逐项拆成单行，逐条记录，避免多行日志被拆开重排。"""
     kind_text = {
         "scheduled": "定时扫描（按生效间隔触发）",
         "manual": "手动扫描（POST /api/v1/scan）",
@@ -320,6 +320,7 @@ def describe_run_params(kind: str, force: bool, dry_run: bool, ignore_dedup: boo
     lines.extend(
         [
             "- 窗口：按会话 time.updated 过滤，区间 = [max(上次结束-重叠秒数(默认300s), 当前-回溯小时(默认24h)), 当前]，非创建时间",
+            "- 扫描字段(默认全开)：info.title / message.error / part.text / user.text / part.reasoning / tool.input / tool.output / tool.error（synthetic 文本按角色归入 text 桶，SCAN_SYNTHETIC=false 可关闭）",
             f"- force={force}：{force_text}",
             f"- dryRun={dry_run}：{dry_text}",
             f"- ignoreDedup={ignore_dedup}：{dedup_text}",
@@ -393,6 +394,7 @@ def collect_units(archive: Mapping[str, Any], settings: Settings) -> list[_Unit]
         "info.title": [],
         "message.error": [],
         "part.text": [],
+        "tool.input": [],
         "tool.output": [],
         "tool.error": [],
         "part.reasoning": [],
@@ -422,6 +424,10 @@ def collect_units(archive: Mapping[str, Any], settings: Settings) -> list[_Unit]
             part_type = str(part.get("type") or "")
             if part_type == "tool":
                 state = part.get("state") if isinstance(part.get("state"), Mapping) else {}
+                if settings.scan_tool_input:
+                    buckets["tool.input"].append(
+                        _Unit("tool.input", part_message_id, part_id, role, _as_text(state.get("input")))
+                    )
                 buckets["tool.output"].append(
                     _Unit("tool.output", part_message_id, part_id, role, _as_text(state.get("output")))
                 )
@@ -434,16 +440,29 @@ def collect_units(archive: Mapping[str, Any], settings: Settings) -> list[_Unit]
                         _Unit("part.reasoning", part_message_id, part_id, role, _as_text(part.get("text")))
                     )
             elif part_type == "text":
-                if part.get("synthetic"):
+                if part.get("synthetic") and not settings.scan_synthetic:
                     continue
-                unit = _Unit("part.text", part_message_id, part_id, role, _as_text(part.get("text")))
+                text = _as_text(part.get("text"))
                 if role == "user":
                     if settings.scan_user_text:
-                        buckets["user.text"].append(unit)
+                        buckets["user.text"].append(
+                            _Unit("user.text", part_message_id, part_id, role, text)
+                        )
                 else:
-                    buckets["part.text"].append(unit)
+                    buckets["part.text"].append(
+                        _Unit("part.text", part_message_id, part_id, role, text)
+                    )
 
-    order = ["info.title", "message.error", "part.text", "tool.output", "tool.error", "part.reasoning", "user.text"]
+    order = [
+        "info.title",
+        "message.error",
+        "part.text",
+        "tool.input",
+        "tool.output",
+        "tool.error",
+        "part.reasoning",
+        "user.text",
+    ]
     return [unit for key in order for unit in buckets[key] if unit.text]
 
 

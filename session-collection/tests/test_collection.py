@@ -803,5 +803,86 @@ class AgentAuthTestCase(unittest.TestCase):
         finder.assert_called_once_with(base_url)
 
 
+class ScanFieldCoverageTestCase(unittest.TestCase):
+    """回归：工具 input、user 正文、reasoning、synthetic 默认纳入扫描。"""
+
+    def test_fields_scanned_by_default(self) -> None:
+        settings = Settings(sandbox_id="sb-1", user_id="u-1")
+        archive: dict[str, Any] = {
+            "info": {"id": "ses_1", "title": "标题"},
+            "messages": [
+                {
+                    "info": {"id": "m1", "role": "user"},
+                    "parts": [{"id": "p1", "type": "text", "text": "用户输入里有 TestAgent"}],
+                },
+                {
+                    "info": {"id": "m2", "role": "assistant"},
+                    "parts": [
+                        {
+                            "id": "p2",
+                            "type": "text",
+                            "synthetic": True,
+                            "text": "系统摘要里有 TestAgent",
+                        },
+                        {"id": "p3", "type": "reasoning", "text": "思考里有 TestAgent"},
+                        {
+                            "id": "p4",
+                            "type": "tool",
+                            "state": {
+                                "input": {"query": "工具入参里有 TestAgent"},
+                                "output": "工具输出里有 TestAgent",
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        hits = analyze(archive, (make_rule("r1", "关键词", "TestAgent"),), settings)
+        self.assertEqual(len(hits), 1)
+        fields = sorted({coord["field"] for coord in hits[0].coords})
+        self.assertEqual(
+            fields,
+            ["part.reasoning", "part.text", "tool.input", "tool.output", "user.text"],
+        )
+
+    def test_fields_can_be_disabled(self) -> None:
+        settings = Settings(
+            sandbox_id="sb-1",
+            user_id="u-1",
+            scan_user_text=False,
+            scan_reasoning=False,
+            scan_tool_input=False,
+            scan_synthetic=False,
+        )
+        archive: dict[str, Any] = {
+            "info": {"id": "ses_1", "title": "标题"},
+            "messages": [
+                {
+                    "info": {"id": "m1", "role": "user"},
+                    "parts": [{"id": "p1", "type": "text", "text": "用户输入里有 TestAgent"}],
+                },
+                {
+                    "info": {"id": "m2", "role": "assistant"},
+                    "parts": [
+                        {
+                            "id": "p2",
+                            "type": "text",
+                            "synthetic": True,
+                            "text": "系统摘要里有 TestAgent",
+                        },
+                        {"id": "p3", "type": "reasoning", "text": "思考里有 TestAgent"},
+                        {
+                            "id": "p4",
+                            "type": "tool",
+                            "state": {"input": "工具入参里有 TestAgent", "output": "无关输出"},
+                        },
+                    ],
+                },
+            ],
+        }
+        hits = analyze(archive, (make_rule("r1", "关键词", "TestAgent"),), settings)
+        self.assertEqual(hits, [])
+
+
 if __name__ == "__main__":
     unittest.main()

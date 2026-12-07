@@ -122,8 +122,10 @@ class Settings:
     max_coords_per_rule: int = 50
     store_batch_size: int = 200
     max_backfill_hours: int = 168
-    scan_user_text: bool = False
-    scan_reasoning: bool = False
+    scan_user_text: bool = True
+    scan_reasoning: bool = True
+    scan_tool_input: bool = True
+    scan_synthetic: bool = True
     dedup_by_updated: bool = True
     state_dir: Path = Path("data")
 
@@ -170,8 +172,10 @@ class Settings:
             max_coords_per_rule=max(1, _env_int("MAX_COORDS_PER_RULE", default=50)),
             store_batch_size=max(1, _env_int("STORE_BATCH_SIZE", default=200)),
             max_backfill_hours=max(1, _env_int("MAX_BACKFILL_HOURS", default=168)),
-            scan_user_text=_env_bool("SCAN_USER_TEXT", default=False),
-            scan_reasoning=_env_bool("SCAN_REASONING", default=False),
+            scan_user_text=_env_bool("SCAN_USER_TEXT", default=True),
+            scan_reasoning=_env_bool("SCAN_REASONING", default=True),
+            scan_tool_input=_env_bool("SCAN_TOOL_INPUT", default=True),
+            scan_synthetic=_env_bool("SCAN_SYNTHETIC", default=True),
             dedup_by_updated=_env_bool("DEDUP_BY_UPDATED", default=True),
             state_dir=Path(_env_str("STATE_DIR", default="data") or "data"),
         )
