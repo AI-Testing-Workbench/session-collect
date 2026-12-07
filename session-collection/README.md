@@ -78,7 +78,7 @@ TESTAGENT_CLOUD_SERVICE_USER 未配置
 ```bash
 cd session-collection
 python app.py
-# 默认监听 0.0.0.0:8081，启动即拉一次规则，按动态间隔定时扫描
+# 默认监听 0.0.0.0:8081，启动即拉一次规则；长轮询等待规则/执行令牌变化，按动态间隔定时扫描
 ```
 
 启动过程：`Settings.from_env()` → 首次 `RuleCache.refresh()` → 启动 `rule-worker` / `scan-worker` 两个守护线程 → HTTP 服务。本地联调可加 `SCAN_ON_START=true` 让启动即跑一轮扫描。
@@ -107,7 +107,8 @@ python app.py
 | `MANAGE_BASE_URL`              | <br />`http://127.0.0.1:8091` | session-manage 地址                                                                    |
 | `MANAGE_TIMEOUT_SECONDS`       | `10.0`                        | manage 请求超时                                                                        |
 | `MANAGE_RETRIES`               | `3`                           | manage 请求重试次数（5xx 按 1s/2s/4s）                                                 |
-| `RULE_POLL_SECONDS`            | `60`                          | 规则刷新周期（最小 5）                                                                 |
+| `RULE_POLL_SECONDS`            | `60`                          | 规则刷新兜底周期（最小 5）；manage 不支持长轮询时按此周期轮询                         |
+| `RULE_POLL_WAIT_SECONDS`       | `25`                          | 规则长轮询等待秒数（0–30）；0 表示关闭长轮询，仅按 `RULE_POLL_SECONDS` 轮询 |
 | `SCAN_INTERVAL_SECONDS`        | `3600`                        | 默认扫描周期（最小 60）；若规则命中动态间隔条件则以规则`scheduleIerval` 为准         |
 | `SCAN_ON_START`                | `false`                       | 启动即跑一轮扫描                                                                       |
 | `LOOKBACK_HOURS`               | `24`                          | 首次扫描/兜底窗口回溯小时数                                                            |
@@ -142,6 +143,10 @@ python app.py
 - 拉取失败**保留上一版快照**并计数，第 1、11、21… 次失败打 WARNING，避免 manage 抖动导致整轮不采。
 - 规则为空或全部被沙箱过滤掉：本轮不采集，不是错误。
 - `GET /api/v1/rules` 返回当前内存快照，便于排查「规则是否已生效」。
+- 规则拉取默认使用**长轮询**：`GET /api/v1/rules?enabledOnly=true&wait=RULE_POLL_WAIT_SECONDS&version=<上次版本>`，规则增删改或下发执行令牌时 manage 立即返回；manage 不支持长轮询时自动退回 `RULE_POLL_SECONDS` 固定间隔。
+- 规则对象可携带 `runRequestedTime`（立即执行令牌）。采集端只对当前沙箱适用且编译成功的规则收集待执行请求，并用 `STATE_DIR/rule-runs.json` 记录已处理令牌，重启后不会重复执行同一次请求。
+
+- `GET /api/v1/rules` 还可带 `scans`（仅 queued）。采集端只收本沙箱的扫描任务，令牌是 `requestedTime`，已处理记录写在 `STATE_DIR/session-scans.json`。
 
 ### 4.2 正则回溯风险
 
@@ -234,7 +239,7 @@ row = {
 
 | 线程            | 周期                         | 行为                           |
 | --------------- | ---------------------------- | ------------------------------ |
-| `rule-worker` | 60s（`RULE_POLL_SECONDS`） | `RuleCache.refresh()`        |
+| `rule-worker` | 长轮询（默认等待 25s；兜底 `RULE_POLL_SECONDS=60s`） | `RuleCache.refresh(wait=...)` |
 | `scan-worker` | 动态：默认 3600s，规则可覆盖 | `scanner.run_scheduled(...)` |
 
 **动态定时规则**：`scan-worker` 不再固定整点触发，而是维护独立的「下一次触发时刻」`next_scan_monotonic`（首次 = 启动时刻 + 间隔，之后 = 每次扫描结束时刻 + 间隔），按 1 秒粒度轮询逼近该时刻。生效间隔由 `RuleCache.effective_interval()` 计算：
@@ -278,6 +283,10 @@ else:
 ```
 
 > 注意：不能以 `last_scan_monotonic or now` 作为倒计时基准——首次扫描前基准为空时每轮都会重置成完整间隔，导致定时扫描**永不触发**（`SCAN_ON_START=false` 时的历史 bug）。`nextScanAt` 同样基于固定 due 展示，不会随时间整体平移。
+
+**立即执行（requested）**：manage 下发新执行令牌后（`POST /api/v1/rules/{id}/run` 或创建规则时 `runNow=true`），`rule-worker` 在长轮询返回时发现待执行请求，`scan-worker` 立即以 `kind=requested`、`force=true` 跑一轮（窗口与定时扫描相同），并把统计回执到 `/api/v1/rules/{id}/run/ack`：成功 `done`、失败 `failed`（30 秒后重试）。单次执行成功后令牌写入 `STATE_DIR/rule-runs.json`，重启后不会重复执行；已有采集在执行时等待其结束（5 秒重试）。执行完成后下一次定时触发时刻 = 本次结束时刻 + 生效间隔。`GET /api/v1/status` 的 `pendingRunRequests` 可查看排队中的执行请求数。
+
+**按会话导入（session）**：manage `POST /api/v1/scans` 写入 queued 任务后，同样经 `GET /api/v1/rules` 的 `scans` 下发。采集端只处理本沙箱、且 `requestedTime` 未在 `session-scans.json` 出现过的任务；`scan-worker` 以 `lastKind=session` 导出该会话，筛 assistant 消息里全部 `type=tool` 且 `state.status=completed`、无 `error` 的节点，最多 100 个 messageId 写成一行 collection（`status=active`，规则 id 为 `session-tools`）。无成功 tool 不写 collection，仍 ack `done` 且 `messages=0`。回执走 `POST /api/v1/scans/{id}/ack`。`GET /api/v1/status` 的 `pendingScanRequests` / `GET /api/v1/rules` 的 `pendingScans` 可查看排队中的会话扫描。
 
 扫描流程：
 
@@ -388,6 +397,8 @@ curl -X POST http://127.0.0.1:8081/api/v1/backfill \
 
 手动触发一轮扫描，窗口与定时扫描相同（见 4.5）。
 
+请求处理前会先刷新一次规则快照，因此刚在 manage 定义/修改的规则对本次手动扫描立即生效；排队中的「立即执行」请求也会在此轮一并执行并回执。`force` 未显式指定时，若存在待执行请求也会强制忽略当天去重。
+
 - 入参：
 
 | 字段      | 来源   | 类型 | 默认      | 含义                                                  |
@@ -456,9 +467,12 @@ curl -X POST http://127.0.0.1:8081/api/v1/scan \
 | `pattern`        | string | 正则源码                                   |
 | `sandboxIds`     | string | 规则声明的沙箱范围                         |
 | `scheduleIerval` | int    | 规则声明的定时扫描间隔（秒），0 = 未配置   |
+| `runRequestedTime` | string | manage 下发的立即执行令牌；空串表示无待执行请求 |
 | `enabled`        | bool   | 恒为`true`（只加载启用规则）             |
 | `compiled`       | bool   | 恒为`true`（编译失败的规则不会进入快照） |
 | `compiledAt`     | string | 该快照生效时间                             |
+
+`as_json()` 额外返回 `pendingScans`：当前沙箱排队中的会话扫描 `{id,sandboxId,sessionId,token}`。
 
 ### 5.5 `GET /api/v1/status`
 
@@ -472,10 +486,12 @@ curl -X POST http://127.0.0.1:8081/api/v1/scan \
 | `scanIntervalRuleId`   | string / null | 触发动态间隔的规则 id（32 位十六进制）；用默认值时为`null` |
 | `scanIntervalRuleName` | string        | 触发动态间隔的规则名；用默认值时为空串                       |
 | `lastScanAt`           | string / null | 上次扫描/补采开始时间                                        |
-| `lastKind`             | string / null | `scheduled` / `manual` / `backfill`                    |
+| `lastKind`             | string / null | `scheduled` / `manual` / `requested` / `backfill` / `session` |
 | `lastStats`            | object / null | 上次统计，结构同 5.3 出参表                                  |
 | `lastError`            | string / null | 上次错误摘要，无错误为`null`                               |
 | `ruleUpdatedAt`        | string / null | 规则上次成功刷新时间                                         |
+| `pendingRunRequests`   | int           | 排队中的「立即执行」请求数                                   |
+| `pendingScanRequests`  | int           | 排队中的「按会话导入」请求数                                   |
 
 ### 5.6 错误响应
 
@@ -489,7 +505,7 @@ curl -X POST http://127.0.0.1:8081/api/v1/scan \
 
 ## 6. 测试
 
-用例文件 `tests/test_collection.py`，覆盖：沙箱过滤（空串全命中/含当前 id/不含跳过/多值含空格）、一个会话命中多条规则只写一行且数组对齐、规则改名后取最新、坐标 `line/column` 与 50 条截断、同日二轮跳过与 `updated` 变化重扫、跨天文件清理、指定区间补采忽略去重文件、时间格式解析与跨度超限、规则拉取失败保留旧快照、会话列表游标翻页与 404 回退、自举 401 时进程凭据兜底、兜底关闭时报错可操作、业务 401 时刷新凭据并重试。
+用例文件 `tests/test_collection.py`，覆盖：沙箱过滤（空串全命中/含当前 id/不含跳过/多值含空格）、一个会话命中多条规则只写一行且数组对齐、规则改名后取最新、坐标 `line/column` 与 50 条截断、同日二轮跳过与 `updated` 变化重扫、跨天文件清理、指定区间补采忽略去重文件、时间格式解析与跨度超限、规则拉取失败保留旧快照、会话列表游标翻页与 404 回退、自举 401 时进程凭据兜底、兜底关闭时报错可操作、业务 401 时刷新凭据并重试；立即执行部分覆盖待执行请求识别（仅当前沙箱适用规则）、强制扫描并回执、已处理令牌持久化后不重复执行、手动扫描前刷新规则；按会话导入覆盖本沙箱 scan 入队、他沙箱忽略、`requestedTime` 去重、成功 tool 写成一行 `status=active`、无成功 tool 不写库仍 ack `done`、超过 100 条截断、`lastKind=session`；长轮询部分覆盖 `wait`/`version` 请求参数与版本解析。
 
 ```bash
 cd session-collection

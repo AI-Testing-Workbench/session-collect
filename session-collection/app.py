@@ -39,6 +39,8 @@ class Runtime:
     last_scan_monotonic: float | None = None
     next_scan_monotonic: float | None = None
     _active_interval: int | None = None
+    _run_retry_monotonic: float | None = None
+    _scan_retry_monotonic: float | None = None
     _scan_seq: int = 0
     _seq_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _threads: list[threading.Thread] | None = field(default=None, repr=False)
@@ -85,11 +87,19 @@ class Runtime:
 
     def _rule_worker(self) -> None:
         while True:
+            started = time.monotonic()
             try:
-                self.cache.refresh()
+                self.cache.refresh(wait=self.settings.rule_poll_wait_seconds)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("规则轮询异常: %s", exc)
-            time.sleep(self.settings.rule_poll_seconds)
+            took = time.monotonic() - started
+            if self.cache.changed or self.cache.pending_runs() or self.cache.pending_scans():
+                # 规则/执行令牌已变化：立即再次拉取（长轮询会继续挂起等待下一次变化）
+                continue
+            wait = self.settings.rule_poll_wait_seconds
+            if wait <= 0 or took < wait * 0.5:
+                # 未开启长轮询或 manage 不支持长轮询（立即返回）：回到固定间隔
+                time.sleep(self.settings.rule_poll_seconds)
 
     def _scan_worker(self) -> None:
         # 按当前生效间隔倒计时；规则热加载改变间隔时，立即按新间隔采集一次。
@@ -98,6 +108,16 @@ class Runtime:
         if self.settings.scan_on_start:
             self._scheduled_scan()
         while True:
+            if self.cache.pending_runs() and (
+                self._run_retry_monotonic is None or time.monotonic() >= self._run_retry_monotonic
+            ):
+                self._requested_scan()
+                continue
+            if self.cache.pending_scans() and (
+                self._scan_retry_monotonic is None or time.monotonic() >= self._scan_retry_monotonic
+            ):
+                self._requested_session()
+                continue
             current = self.scan_interval
             interval = max(60, current.seconds)
             now = time.monotonic()
@@ -158,6 +178,109 @@ class Runtime:
             self.next_scan_monotonic = time.monotonic() + interval
             self._active_interval = interval
 
+    def _requested_scan(self) -> None:
+        """执行 manage 下发的「立即执行」请求：强制全量扫描当前窗口并回执结果。"""
+        pending = self.cache.pending_runs()
+        if not pending:
+            return
+        self.last_scan_monotonic = time.monotonic()
+        seq = self.next_scan_seq()
+        logger.info(
+            "规则立即执行触发: scanSeq=#%d 规则=%s",
+            seq,
+            ",".join(f"#{rule_id}" for rule_id, _ in pending),
+        )
+        try:
+            stats = self.scanner.run_scheduled(last_end_ms=self.last_end_ms, kind="requested", force=True, run_id=seq)
+            self.record(stats, "requested")
+            self._run_retry_monotonic = None
+            self.ack_runs(pending, stats, "done")
+        except ScanInProgress:
+            self._run_retry_monotonic = time.monotonic() + 5.0
+            logger.info("规则立即执行等待：已有采集在执行")
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = str(exc)
+            self._run_retry_monotonic = time.monotonic() + 30.0
+            logger.warning("规则立即执行失败: %s", exc)
+            self.ack_runs(pending, None, "failed", str(exc))
+        finally:
+            interval = max(60, self.scan_interval.seconds)
+            self.next_scan_monotonic = time.monotonic() + interval
+            self._active_interval = interval
+
+    def ack_runs(self, pending: list[tuple[str, str]], stats: RunStats | None, status: str, error: str = "") -> None:
+        """把执行结果回执给 manage；回执失败也标记已处理，避免反复重扫。"""
+        payload = stats.to_json() if stats is not None else {}
+        for rule_id, token in pending:
+            try:
+                self.manage.ack_rule_run(
+                    rule_id=rule_id,
+                    token=token,
+                    sandbox_id=self.settings.sandbox_id,
+                    status=status,
+                    stats=payload,
+                    error=error,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("规则执行回执失败 #%s: %s", rule_id, exc)
+            finally:
+                self.cache.mark_run_done(rule_id, token)
+
+    def _requested_session(self) -> None:
+        """执行 manage 下发的按会话扫描：导出该会话、筛成功工具调用并回执。"""
+        pending = self.cache.pending_scans()
+        if not pending:
+            return
+        scan_id, item = pending[0]
+        session_id = item.get("sessionId") or ""
+        self.last_scan_monotonic = time.monotonic()
+        seq = self.next_scan_seq()
+        logger.info("会话扫描触发: scanSeq=#%d scan=#%s session=%s", seq, scan_id, session_id)
+        try:
+            stats = self.scanner.run_session(session_id)
+            self.last_kind = "session"
+            self.last_error = None
+            self.last_scan_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._scan_retry_monotonic = None
+            self.ack_scans([(scan_id, item)], stats, "done")
+        except ScanInProgress:
+            self._scan_retry_monotonic = time.monotonic() + 5.0
+            logger.info("会话扫描等待：已有采集在执行")
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = str(exc)
+            self._scan_retry_monotonic = time.monotonic() + 30.0
+            logger.warning("会话扫描失败: %s", exc)
+            self.ack_scans([(scan_id, item)], None, "failed", str(exc))
+        finally:
+            interval = max(60, self.scan_interval.seconds)
+            self.next_scan_monotonic = time.monotonic() + interval
+            self._active_interval = interval
+
+    def ack_scans(
+        self,
+        pending: list[tuple[str, dict[str, str]]],
+        stats: dict[str, Any] | None,
+        status: str,
+        error: str = "",
+    ) -> None:
+        """把会话扫描结果回执给 manage；回执失败也标记已处理，避免反复重扫。"""
+        payload = stats if stats is not None else {}
+        for scan_id, item in pending:
+            token = item.get("token") or ""
+            try:
+                self.manage.ack_scan(
+                    scan_id=scan_id,
+                    sandbox_id=self.settings.sandbox_id,
+                    status=status,
+                    stats=payload,
+                    collection_id=str(payload.get("collectionId") or ""),
+                    error=error,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("会话扫描回执失败 #%s: %s", scan_id, exc)
+            finally:
+                self.cache.mark_scan_done(scan_id, token)
+
     def health_json(self) -> dict[str, Any]:
         interval = self.scan_interval
         return {
@@ -186,6 +309,8 @@ class Runtime:
             "lastStats": self.last_stats.to_json() if self.last_stats else None,
             "lastError": self.last_error,
             "ruleUpdatedAt": self.cache.last_ok_at,
+            "pendingRunRequests": len(self.cache.pending_runs()),
+            "pendingScanRequests": len(self.cache.pending_scans()),
         }
 
 
@@ -275,12 +400,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _scan(self) -> None:
         body = self._read_json()
+        # 手动扫描前先刷新规则，保证刚定义/修改的规则立即生效；
+        # 同一轮里顺带处理排队中的「立即执行」请求，并回执结果。
+        self.runtime.cache.refresh()
+        pending = self.runtime.cache.pending_runs()
         stats = self.runtime.scanner.run_scheduled(
             last_end_ms=self.runtime.last_end_ms,
-            force=_bool(body.get("force"), False),
+            force=_bool(body.get("force"), False) or bool(pending),
             run_id=self.runtime.next_scan_seq(),
         )
         self.runtime.record(stats, "manual")
+        self.runtime.ack_runs(pending, stats, "done")
         self._send_json(200, ok(stats.to_json()))
 
     def _backfill(self) -> None:

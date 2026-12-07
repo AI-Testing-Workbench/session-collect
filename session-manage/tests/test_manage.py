@@ -8,11 +8,13 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -159,10 +161,67 @@ class ManageTestCase(unittest.TestCase):
         self.assertEqual(row["ruleNames"], ["异常", "超时"])
         self.assertEqual(row["matchCoords"][0]["ruleId"], "r_12")
         self.assertEqual(row["userId"], "u-1")
+        self.assertEqual(row["status"], "pending")
 
         status, listing = self.request("GET", "/api/v1/collections?ruleId=r_99")
         self.assertEqual(status, 200)
         self.assertEqual(listing["body"]["total"], 0)
+
+    def test_collection_review_status(self) -> None:
+        payload = {
+            "sandboxId": "sb-1",
+            "userId": "u-1",
+            "collections": [
+                {
+                    "sessionId": "ses_1",
+                    "sessionTitle": "标题",
+                    "ruleIds": ["r_12"],
+                    "ruleNames": ["异常"],
+                    "matchCoords": [],
+                }
+            ],
+        }
+        status, result = self.request("POST", "/api/v1/collections", payload)
+        self.assertEqual(status, 200)
+        status, listing = self.request("GET", "/api/v1/collections?status=pending")
+        self.assertEqual(listing["body"]["total"], 1)
+        row = listing["body"]["collections"][0]
+        self.assertEqual(row["status"], "pending")
+        cid = row["id"]
+
+        status, reviewed = self.request("POST", f"/api/v1/collections/{cid}/review", {"action": "approve"})
+        self.assertEqual(status, 200)
+        self.assertEqual(reviewed["body"]["status"], "active")
+
+        status, listing = self.request("GET", "/api/v1/collections?status=pending")
+        self.assertEqual(listing["body"]["total"], 0)
+        status, listing = self.request("GET", "/api/v1/collections?status=active")
+        self.assertEqual(listing["body"]["total"], 1)
+
+        # 重扫（upsert）不覆盖审核状态
+        status, result = self.request("POST", "/api/v1/collections", payload)
+        self.assertEqual(status, 200)
+        status, listing = self.request("GET", "/api/v1/collections?status=active")
+        self.assertEqual(listing["body"]["total"], 1)
+        self.assertEqual(listing["body"]["collections"][0]["status"], "active")
+
+        status, reviewed = self.request("POST", f"/api/v1/collections/{cid}/review", {"action": "reject"})
+        self.assertEqual(status, 200)
+        self.assertEqual(reviewed["body"]["status"], "rejected")
+        status, listing = self.request("GET", "/api/v1/collections?status=pending")
+        self.assertEqual(listing["body"]["total"], 0)
+        status, listing = self.request("GET", "/api/v1/collections?status=active")
+        self.assertEqual(listing["body"]["total"], 0)
+
+        status, data = self.request("GET", "/api/v1/collections?status=bogus")
+        self.assertEqual(status, 400)
+        self.assertEqual(data["returnCode"], "BEE0002")
+        status, data = self.request("POST", f"/api/v1/collections/{cid}/review", {"action": "noop"})
+        self.assertEqual(status, 400)
+        self.assertEqual(data["returnCode"], "BEE0002")
+        status, data = self.request("POST", "/api/v1/collections/missingid/review", {"action": "approve"})
+        self.assertEqual(status, 404)
+        self.assertEqual(data["returnCode"], "BEE0003")
 
     def test_collections_accepts_long_rule_ids(self) -> None:
         # rule_ids 扩到 varchar(2000)：40 个 32 位 id 的 JSON 数组长度约 1360，旧 512 存不下
@@ -389,6 +448,269 @@ class LikeApiTestCase(ManageTestCase):
         self.assertEqual(status, 400)
         self.assertIn("traceId", data["errorMsg"])
 
+    def test_rule_run_and_ack(self) -> None:
+        status, created = self.request(
+            "POST",
+            "/api/v1/rules",
+            {"name": "立即执行", "pattern": "x", "sandboxIds": "sb-1", "runNow": True},
+        )
+        self.assertEqual(status, 201)
+        rule = created["body"]
+        self.assertTrue(rule["runRequestedTime"])
+        self.assertEqual(rule["lastRunStatus"], "")
+        rule_id = rule["id"]
+
+        status, rules = self.request("GET", "/api/v1/rules?enabledOnly=true")
+        self.assertEqual(status, 200)
+        self.assertTrue(rules["body"]["version"])
+        self.assertTrue(rules["body"]["rules"][0]["runRequestedTime"])
+
+        status, acked = self.request(
+            "POST",
+            f"/api/v1/rules/{rule_id}/run/ack",
+            {
+                "sandboxId": "sb-1",
+                "runRequestedTime": rule["runRequestedTime"],
+                "status": "done",
+                "stats": {"scanned": 3, "sessionsHit": 1},
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(acked["body"]["lastRunStatus"], "done")
+        self.assertEqual(acked["body"]["lastRunSandboxId"], "sb-1")
+        self.assertEqual(acked["body"]["lastRunStats"]["stats"]["scanned"], 3)
+        self.assertEqual(acked["body"]["lastRunStats"]["runRequestedTime"], rule["runRequestedTime"])
+
+        status, ran = self.request("POST", f"/api/v1/rules/{rule_id}/run")
+        self.assertEqual(status, 200)
+        self.assertEqual(ran["body"]["id"], rule_id)
+        self.assertNotEqual(ran["body"]["runRequestedTime"], rule["runRequestedTime"])
+
+        status, data = self.request("POST", "/api/v1/rules/missing/run")
+        self.assertEqual(status, 404)
+        status, data = self.request("POST", f"/api/v1/rules/{rule_id}/run/ack", {"status": "bogus"})
+        self.assertEqual(status, 400)
+
+        status, created = self.request(
+            "POST",
+            "/api/v1/rules",
+            {"name": "停用不执行", "pattern": "x", "enabled": False, "runNow": True},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(created["body"]["runRequestedTime"], "")
+        status, data = self.request("POST", f"/api/v1/rules/{created['body']['id']}/run")
+        self.assertEqual(status, 400)
+
+    def test_rules_long_poll_wakes_on_change(self) -> None:
+        status, rules = self.request("GET", "/api/v1/rules")
+        self.assertEqual(status, 200)
+        version = rules["body"]["version"]
+        result: dict[str, tuple[int, dict]] = {}
+
+        def poll() -> None:
+            result["value"] = self.request(
+                "GET", f"/api/v1/rules?enabledOnly=true&wait=5&version={quote(version, safe='')}"
+            )
+
+        started = time.monotonic()
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        time.sleep(0.3)
+        self.request("POST", "/api/v1/rules", {"name": "唤醒", "pattern": "x"})
+        thread.join(timeout=6)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4.5)
+        self.assertEqual(result["value"][0], 200)
+        self.assertEqual(result["value"][1]["body"]["total"], 1)
+
+
+    def test_scan_session_queued_and_acked(self) -> None:
+        status, created = self.request("POST", "/api/v1/scans", {"sandboxId": "sb-1", "sessionId": "ses_1"})
+        self.assertEqual(status, 201)
+        row = created["body"]
+        self.assertEqual(row["sandboxId"], "sb-1")
+        self.assertEqual(row["sessionId"], "ses_1")
+        self.assertEqual(row["status"], "queued")
+        self.assertTrue(row["requestedTime"])
+        scan_id = row["id"]
+
+        status, listing = self.request("GET", "/api/v1/rules")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listing["body"]["scans"]), 1)
+        self.assertEqual(listing["body"]["scans"][0]["id"], scan_id)
+        self.assertEqual(listing["body"]["scans"][0]["sessionId"], "ses_1")
+        version = listing["body"]["version"]
+
+        status, acked = self.request(
+            "POST",
+            f"/api/v1/scans/{scan_id}/ack",
+            {"sandboxId": "sb-1", "status": "done", "stats": {"messages": 2}, "collectionId": "c1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(acked["body"]["status"], "done")
+        self.assertEqual(acked["body"]["collectionId"], "c1")
+        self.assertEqual(acked["body"]["stats"]["messages"], 2)
+
+        status, listing = self.request("GET", "/api/v1/rules")
+        self.assertEqual(listing["body"]["scans"], [])
+        self.assertNotEqual(listing["body"]["version"], version)
+
+    def test_scan_wakes_rules_long_poll(self) -> None:
+        status, rules = self.request("GET", "/api/v1/rules")
+        version = rules["body"]["version"]
+        result: dict[str, tuple[int, dict]] = {}
+
+        def poll() -> None:
+            result["value"] = self.request(
+                "GET", f"/api/v1/rules?enabledOnly=true&wait=5&version={quote(version, safe='')}"
+            )
+
+        started = time.monotonic()
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        time.sleep(0.3)
+        self.request("POST", "/api/v1/scans", {"sandboxId": "sb-1", "sessionId": "ses_wake"})
+        thread.join(timeout=6)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4.5)
+        self.assertEqual(result["value"][0], 200)
+        self.assertEqual(len(result["value"][1]["body"]["scans"]), 1)
+
+    def test_scan_requires_ids(self) -> None:
+        status, err = self.request("POST", "/api/v1/scans", {"sandboxId": "sb-1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(err["returnCode"], "BEE0002")
+        status, err = self.request("POST", "/api/v1/scans", {"sessionId": "ses_1"})
+        self.assertEqual(status, 400)
+        self.assertEqual(err["returnCode"], "BEE0002")
+
+    def test_session_rule_shares_rule_table(self) -> None:
+        status, err = self.request(
+            "POST",
+            "/api/v1/rules",
+            {"name": "导入", "sessionId": "ses_1", "sandboxIds": "sb-1,sb-2"},
+        )
+        self.assertEqual(status, 400)
+        status, err = self.request(
+            "POST",
+            "/api/v1/rules",
+            {"name": "导入", "sessionId": "ses_1"},
+        )
+        self.assertEqual(status, 400)
+
+        status, created = self.request(
+            "POST",
+            "/api/v1/rules",
+            {
+                "name": "导入会话",
+                "sessionId": "ses_rule",
+                "sandboxIds": "sb-1",
+                "runNow": True,
+            },
+        )
+        self.assertEqual(status, 201)
+        rule = created["body"]
+        self.assertEqual(rule["sessionId"], "ses_rule")
+        self.assertEqual(rule["sandboxIds"], "sb-1")
+        self.assertEqual(rule["pattern"], "(?!)")
+        self.assertEqual(rule["scheduleIerval"], 0)
+        self.assertEqual(rule["lastRunStatus"], "queued")
+
+        status, listing = self.request("GET", "/api/v1/rules")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["body"]["total"], 1)
+        self.assertEqual(listing["body"]["rules"][0]["sessionId"], "ses_rule")
+        self.assertEqual(len(listing["body"]["scans"]), 1)
+        self.assertEqual(listing["body"]["scans"][0]["sessionId"], "ses_rule")
+        self.assertEqual(listing["body"]["scans"][0]["ruleId"], rule["id"])
+
+        scan_id = listing["body"]["scans"][0]["id"]
+        status, acked = self.request(
+            "POST",
+            f"/api/v1/scans/{scan_id}/ack",
+            {"sandboxId": "sb-1", "status": "done", "stats": {"messages": 3}, "collectionId": "c1"},
+        )
+        self.assertEqual(status, 200)
+        status, rules = self.request("GET", "/api/v1/rules")
+        self.assertEqual(rules["body"]["scans"], [])
+        row = rules["body"]["rules"][0]
+        self.assertEqual(row["lastRunStatus"], "done")
+        self.assertEqual(row["lastRunSandboxId"], "sb-1")
+        self.assertEqual(row["lastRunStats"]["stats"]["messages"], 3)
+
+        status, ran = self.request("POST", f"/api/v1/rules/{rule['id']}/run")
+        self.assertEqual(status, 200)
+        self.assertEqual(ran["body"]["lastRunStatus"], "queued")
+        status, listing = self.request("GET", "/api/v1/rules")
+        self.assertEqual(len(listing["body"]["scans"]), 1)
+
+    def test_scan_get_after_ack(self) -> None:
+        status, created = self.request("POST", "/api/v1/scans", {"sandboxId": "sb-1", "sessionId": "ses_1"})
+        self.assertEqual(status, 201)
+        scan_id = created["body"]["id"]
+        status, row = self.request("GET", f"/api/v1/scans/{scan_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(row["body"]["status"], "queued")
+        self.assertEqual(row["body"]["sessionId"], "ses_1")
+
+        status, missing = self.request("GET", "/api/v1/scans/missing")
+        self.assertEqual(status, 404)
+        self.assertEqual(missing["returnCode"], "BEE0003")
+
+        status, acked = self.request(
+            "POST",
+            f"/api/v1/scans/{scan_id}/ack",
+            {"sandboxId": "sb-1", "status": "done", "stats": {"messages": 2, "durationMs": 15}, "collectionId": "c1"},
+        )
+        self.assertEqual(status, 200)
+        status, row = self.request("GET", f"/api/v1/scans/{scan_id}")
+        self.assertEqual(row["body"]["status"], "done")
+        self.assertEqual(row["body"]["collectionId"], "c1")
+        self.assertEqual(row["body"]["stats"]["messages"], 2)
+        self.assertTrue(row["body"]["ackedTime"])
+
+        time.sleep(0.02)
+        status, newer = self.request("POST", "/api/v1/scans", {"sandboxId": "sb-2", "sessionId": "ses_2"})
+        self.assertEqual(status, 201)
+        status, listing = self.request("GET", "/api/v1/scans?limit=10")
+        self.assertEqual(status, 200)
+        ids = [item["id"] for item in listing["body"]["scans"]]
+        self.assertEqual(ids[0], newer["body"]["id"])
+        self.assertIn(scan_id, ids)
+        done = next(item for item in listing["body"]["scans"] if item["id"] == scan_id)
+        self.assertEqual(done["status"], "done")
+
+    def test_collection_insert_status_active(self) -> None:
+        payload = {
+            "sandboxId": "sb-1",
+            "userId": "u-1",
+            "collections": [
+                {
+                    "sessionId": "ses_active",
+                    "sessionTitle": "回放",
+                    "ruleIds": ["session-tools"],
+                    "ruleNames": ["会话工具回放"],
+                    "matchCoords": [],
+                    "status": "active",
+                }
+            ],
+        }
+        status, result = self.request("POST", "/api/v1/collections", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["body"]["inserted"], 1)
+        self.assertTrue(result["body"]["ids"])
+        status, listing = self.request("GET", "/api/v1/collections?status=active&sessionId=ses_active")
+        self.assertEqual(listing["body"]["total"], 1)
+        self.assertEqual(listing["body"]["collections"][0]["status"], "active")
+
+        payload["collections"][0]["sessionTitle"] = "覆盖"
+        status, result = self.request("POST", "/api/v1/collections", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["body"]["updated"], 1)
+        status, listing = self.request("GET", "/api/v1/collections?status=active&sessionId=ses_active")
+        self.assertEqual(listing["body"]["collections"][0]["status"], "active")
+        self.assertEqual(listing["body"]["collections"][0]["sessionTitle"], "覆盖")
+
 
 class IdColumnWidthTestCase(unittest.TestCase):
     """单数 id 列统一 varchar(50)，复数列表字段保持原长度。"""
@@ -399,7 +721,11 @@ class IdColumnWidthTestCase(unittest.TestCase):
             db = Database(Settings(db_driver="sqlite", sqlite_path=path))
             conn = sqlite3.connect(path)
             expected = {
-                "session_collection_rule": {"id": "VARCHAR(50)", "sandbox_ids": "VARCHAR(1024)"},
+                "session_collection_rule": {
+                    "id": "VARCHAR(50)",
+                    "sandbox_ids": "VARCHAR(1024)",
+                    "session_id": "VARCHAR(50)",
+                },
                 "session_collection": {
                     "id": "VARCHAR(50)",
                     "sandbox_id": "VARCHAR(50)",
@@ -415,6 +741,13 @@ class IdColumnWidthTestCase(unittest.TestCase):
                     "trace_id": "VARCHAR(50)",
                     "session_id": "VARCHAR(50)",
                     "description": "VARCHAR(1024)",
+                },
+                "session_scan": {
+                    "id": "VARCHAR(50)",
+                    "sandbox_id": "VARCHAR(50)",
+                    "session_id": "VARCHAR(50)",
+                    "rule_id": "VARCHAR(50)",
+                    "collection_id": "VARCHAR(50)",
                 },
             }
             for table, columns in expected.items():

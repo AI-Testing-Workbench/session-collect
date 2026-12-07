@@ -26,8 +26,17 @@ if str(ROOT) not in sys.path:
 from agent import AgentApiError, AgentClient  # noqa: E402
 from app import create_runtime, create_server  # noqa: E402
 from config import Settings, _env_bool  # noqa: E402
-from rules import Rule, RuleCache, compile_rule  # noqa: E402
-from scanner import RunStats, Scanner, analyze, time_window, to_row  # noqa: E402
+from rules import ManageClient, Rule, RuleCache, compile_rule  # noqa: E402
+from scanner import (  # noqa: E402
+    SCAN_LIMIT,
+    RunStats,
+    Scanner,
+    analyze,
+    session_row,
+    time_window,
+    to_row,
+    tool_messages,
+)
 from state import DailyState  # noqa: E402
 
 
@@ -90,19 +99,50 @@ class FakeManage:
     def __init__(self, rules: list[dict[str, Any]] | None = None) -> None:
         self.rules = rules or []
         self.stored: list[dict[str, Any]] = []
+        self.acked: list[dict[str, Any]] = []
+        self.version = "v1"
         self.fail = False
+        self.scans: list[dict[str, Any]] = []
+        self.acked_scans: list[dict[str, Any]] = []
 
     def get_rules(self) -> list[dict[str, Any]]:
         if self.fail:
             raise RuntimeError("manage down")
         return self.rules
 
+    def get_rules_versioned(
+        self, *, wait: int = 0, version: str = ""
+    ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+        if self.fail:
+            raise RuntimeError("manage down")
+        return self.rules, self.version, self.scans
+
     def store_collections(self, *, sandbox_id: str, user_id: str, rows: list[dict[str, Any]]):
         if self.fail:
             raise RuntimeError("store down")
         for row in rows:
             self.stored.append({"sandboxId": sandbox_id, "userId": user_id, **row})
-        return {"accepted": len(rows), "inserted": len(rows), "updated": 0, "failed": 0, "failures": []}
+        ids = [f"col-{index + 1}" for index in range(len(rows))]
+        return {
+            "accepted": len(rows),
+            "inserted": len(rows),
+            "updated": 0,
+            "failed": 0,
+            "failures": [],
+            "ids": ids,
+        }
+
+    def ack_rule_run(self, **kwargs: Any) -> dict[str, Any]:
+        if self.fail:
+            raise RuntimeError("ack down")
+        self.acked.append(kwargs)
+        return {}
+
+    def ack_scan(self, **kwargs: Any) -> dict[str, Any]:
+        if self.fail:
+            raise RuntimeError("ack down")
+        self.acked_scans.append(kwargs)
+        return {}
 
 
 class CollectionTestCase(unittest.TestCase):
@@ -801,6 +841,286 @@ class AgentAuthTestCase(unittest.TestCase):
         self.assertEqual([item["id"] for item in sessions], ["ses_ok"])
         self.assertEqual(self._session_auths(), ["Basic wrong", "Basic " + self.valid_token])
         finder.assert_called_once_with(base_url)
+
+
+class RuleRunTestCase(unittest.TestCase):
+    """立即执行请求与规则长轮询用例（复用采集测试夹具，避免重复执行父类用例）。"""
+
+    setUp = CollectionTestCase.setUp
+    tearDown = CollectionTestCase.tearDown
+    build_runtime = CollectionTestCase.build_runtime
+
+    def test_rule_run_request_triggers_scan_and_ack(self) -> None:
+        updated_ms = int(time.time() * 1000)
+        agent = FakeAgent(
+            [{"id": "ses_1", "time": {"created": 1, "updated": updated_ms}}],
+            {"ses_1": make_archive("ses_1", "t", text="Traceback")},
+        )
+        manage = FakeManage(
+            [
+                {
+                    "id": "r12",
+                    "name": "异常",
+                    "pattern": "Traceback",
+                    "runRequestedTime": "2026-12-06 12:00:00.000123",
+                },
+                {
+                    "id": "r13",
+                    "name": "其他沙箱",
+                    "pattern": "x",
+                    "sandboxIds": "sb-2",
+                    "runRequestedTime": "2026-12-06 12:00:00.000124",
+                },
+            ]
+        )
+        runtime = self.build_runtime(agent, manage)
+        runtime.cache.refresh()
+        self.assertEqual(runtime.cache.pending_runs(), [("r12", "2026-12-06 12:00:00.000123")])
+
+        runtime._requested_scan()
+
+        self.assertEqual(runtime.cache.pending_runs(), [])
+        self.assertEqual(len(manage.acked), 1)
+        ack = manage.acked[0]
+        self.assertEqual(ack["rule_id"], "r12")
+        self.assertEqual(ack["sandbox_id"], "sb-1")
+        self.assertEqual(ack["status"], "done")
+        self.assertEqual(ack["stats"]["sessionsHit"], 1)
+        self.assertEqual(len(manage.stored), 1)
+
+        runtime.cache.refresh()
+        self.assertEqual(runtime.cache.pending_runs(), [])
+        again = RuleCache(self.settings, manage)
+        again.refresh()
+        self.assertEqual(again.pending_runs(), [])
+
+    def test_manual_scan_refreshes_rules(self) -> None:
+        updated_ms = int(time.time() * 1000)
+        agent = FakeAgent(
+            [{"id": "ses_1", "time": {"created": 1, "updated": updated_ms}}],
+            {"ses_1": make_archive("ses_1", "t", text="Traceback")},
+        )
+        manage = FakeManage([{"id": "r12", "name": "异常", "pattern": "Traceback"}])
+        runtime = self.build_runtime(agent, manage)
+        self.assertEqual(runtime.cache.snapshot(), ())
+        server = create_server(self.settings, runtime=runtime, host="127.0.0.1", port=0)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            request = urllib.request.Request(
+                base + "/api/v1/scan",
+                data=b"{}",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(payload["returnCode"], "SUC0000")
+        self.assertEqual(payload["body"]["sessionsHit"], 1)
+
+    def test_manage_client_long_poll_params(self) -> None:
+        seen: dict[str, str] = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                seen["path"] = self.path
+                body = json.dumps(
+                    {
+                        "returnCode": "SUC0000",
+                        "errorMsg": None,
+                        "body": {"total": 0, "version": "v9", "rules": []},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: Any) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            settings = Settings(
+                sandbox_id="sb-1",
+                user_id="u-1",
+                state_dir=Path(self.tmp.name),
+                manage_base_url=f"http://127.0.0.1:{server.server_address[1]}",
+            )
+            client = ManageClient(settings)
+            rules, version, scans = client.get_rules_versioned(wait=3, version="v1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(rules, [])
+        self.assertEqual(version, "v9")
+        self.assertEqual(scans, [])
+        self.assertIn("enabledOnly=true", seen["path"])
+        self.assertIn("wait=3", seen["path"])
+        self.assertIn("version=v1", seen["path"])
+
+
+def ok_msg(mid: str, pid: str = "prt_tool", shot: str | None = "snap") -> dict[str, Any]:
+    parts: list[dict[str, Any]] = []
+    if shot:
+        parts.append({"id": "prt_start", "type": "step-start", "snapshot": shot})
+    parts.append({"id": pid, "type": "tool", "state": {"status": "completed", "output": "ok"}})
+    return {"info": {"id": mid, "role": "assistant"}, "parts": parts}
+
+
+class SessionScanTestCase(unittest.TestCase):
+    setUp = CollectionTestCase.setUp
+    tearDown = CollectionTestCase.tearDown
+    build_runtime = CollectionTestCase.build_runtime
+
+    def test_tool_messages_filters_and_caps(self) -> None:
+        archive = {
+            "info": {"id": "ses_1", "title": "t", "directory": "/app/biaobai"},
+            "messages": [
+                {"info": {"id": "msg_user", "role": "user"}, "parts": [{"type": "text", "text": "hi"}]},
+                ok_msg("msg_ok"),
+                {
+                    "info": {"id": "msg_err", "role": "assistant"},
+                    "parts": [{"id": "prt_err", "type": "tool", "state": {"status": "error"}}],
+                },
+                {
+                    "info": {"id": "msg_failed", "role": "assistant"},
+                    "parts": [{"id": "prt_fail", "type": "tool", "state": {"status": "completed", "error": "boom"}}],
+                },
+                {
+                    "info": {"id": "msg_mixed", "role": "assistant"},
+                    "parts": [
+                        {"id": "prt_a", "type": "tool", "state": {"status": "completed"}},
+                        {"id": "prt_b", "type": "tool", "state": {"status": "running"}},
+                    ],
+                },
+                {
+                    "info": {"id": "msg_text", "role": "assistant"},
+                    "parts": [{"id": "prt_text", "type": "text", "text": "no tools"}],
+                },
+            ],
+        }
+        rows = tool_messages(archive)
+        self.assertEqual([row["messageId"] for row in rows], ["msg_ok"])
+        self.assertEqual(rows[0]["snapshot"], "snap")
+        self.assertEqual(rows[0]["partId"], "prt_tool")
+        self.assertEqual(rows[0]["directory"], "/app/biaobai")
+
+        many = {
+            "info": {"id": "ses_2"},
+            "messages": [ok_msg(f"msg_{index}", pid=f"prt_{index}", shot=None) for index in range(120)],
+        }
+        capped = tool_messages(many)
+        self.assertEqual(len(capped), SCAN_LIMIT)
+        self.assertEqual(capped[0]["messageId"], "msg_0")
+        self.assertEqual(capped[-1]["messageId"], "msg_99")
+
+    def test_run_session_stores_active_collection(self) -> None:
+        agent = FakeAgent([], {"ses_1": {"info": {"id": "ses_1", "title": "回放"}, "messages": [ok_msg("msg_ok")]}})
+        manage = FakeManage()
+        runtime = self.build_runtime(agent, manage)
+        result = runtime.scanner.run_session("ses_1")
+        self.assertEqual(result["messages"], 1)
+        self.assertEqual(result["inserted"], 1)
+        self.assertEqual(result["collectionId"], "col-1")
+        self.assertEqual(len(manage.stored), 1)
+        row = manage.stored[0]
+        self.assertEqual(row["status"], "active")
+        self.assertEqual(row["ruleIds"], ["session-tools"])
+        coords = row["matchCoords"][0]["coords"]
+        self.assertEqual(coords[0]["messageId"], "msg_ok")
+        self.assertEqual(coords[0]["snapshot"], "snap")
+
+    def test_session_scan_request_acks_and_dedups(self) -> None:
+        agent = FakeAgent([], {"ses_1": {"info": {"id": "ses_1", "title": "t"}, "messages": [ok_msg("msg_ok")]}})
+        manage = FakeManage()
+        manage.scans = [
+            {
+                "id": "scan1",
+                "sandboxId": "sb-1",
+                "sessionId": "ses_1",
+                "requestedTime": "2026-12-06 12:00:00.000001",
+            }
+        ]
+        runtime = self.build_runtime(agent, manage)
+        runtime.cache.refresh()
+        self.assertEqual(len(runtime.cache.pending_scans()), 1)
+
+        runtime._requested_session()
+
+        self.assertEqual(runtime.cache.pending_scans(), [])
+        self.assertEqual(runtime.last_kind, "session")
+        self.assertEqual(len(manage.acked_scans), 1)
+        ack = manage.acked_scans[0]
+        self.assertEqual(ack["scan_id"], "scan1")
+        self.assertEqual(ack["sandbox_id"], "sb-1")
+        self.assertEqual(ack["status"], "done")
+        self.assertEqual(ack["stats"]["messages"], 1)
+        self.assertEqual(ack["collection_id"], "col-1")
+        self.assertEqual(manage.stored[0]["status"], "active")
+
+        runtime.cache.refresh()
+        self.assertEqual(runtime.cache.pending_scans(), [])
+        again = RuleCache(self.settings, manage)
+        again.refresh()
+        self.assertEqual(again.pending_scans(), [])
+
+    def test_session_scan_ignores_other_sandbox(self) -> None:
+        manage = FakeManage()
+        manage.scans = [
+            {
+                "id": "scan2",
+                "sandboxId": "sb-2",
+                "sessionId": "ses_x",
+                "requestedTime": "2026-12-06 12:00:00.000002",
+            }
+        ]
+        runtime = self.build_runtime(FakeAgent([], {}), manage)
+        runtime.cache.refresh()
+        self.assertEqual(runtime.cache.pending_scans(), [])
+
+    def test_session_scan_no_tools_acks_zero(self) -> None:
+        agent = FakeAgent(
+            [],
+            {
+                "ses_empty": {
+                    "info": {"id": "ses_empty", "title": "empty"},
+                    "messages": [{"info": {"id": "msg_text", "role": "assistant"}, "parts": [{"type": "text", "text": "hi"}]}],
+                }
+            },
+        )
+        manage = FakeManage()
+        manage.scans = [
+            {
+                "id": "scan3",
+                "sandboxId": "sb-1",
+                "sessionId": "ses_empty",
+                "requestedTime": "2026-12-06 12:00:00.000003",
+            }
+        ]
+        runtime = self.build_runtime(agent, manage)
+        runtime.cache.refresh()
+        runtime._requested_session()
+        self.assertEqual(manage.stored, [])
+        self.assertEqual(manage.acked_scans[0]["status"], "done")
+        self.assertEqual(manage.acked_scans[0]["stats"]["messages"], 0)
+        self.assertEqual(manage.acked_scans[0]["collection_id"], "")
+        self.assertEqual(runtime.cache.pending_scans(), [])
+
+    def test_session_row_keeps_directory(self) -> None:
+        archive = {"info": {"id": "ses_1", "title": "回放", "directory": "/app/biaobai"}, "messages": []}
+        row = session_row(archive, [{"messageId": "msg_ok"}], "2026-12-06 12:00:00")
+        assert row is not None
+        self.assertEqual(row["directory"], "/app/biaobai")
 
 
 if __name__ == "__main__":

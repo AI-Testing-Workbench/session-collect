@@ -22,6 +22,11 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def new_run_token() -> str:
+    """规则立即执行令牌：微秒级时间戳，采集端按令牌去重，避免重复执行。"""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
 def new_id() -> str:
     """生成 32 位十六进制 id（如 00025269a153e0eabe6258996892082d）。"""
     return uuid.uuid4().hex
@@ -147,6 +152,12 @@ class Database:
               enabled     INTEGER NOT NULL DEFAULT 1,
               sandbox_ids VARCHAR(1024) NOT NULL DEFAULT '',
               schedule_iterval INTEGER NOT NULL DEFAULT 0,
+              session_id  VARCHAR(50) NOT NULL DEFAULT '',
+              run_requested_time VARCHAR(32) NOT NULL DEFAULT '',
+              last_run_time VARCHAR(32) NOT NULL DEFAULT '',
+              last_run_sandbox_id VARCHAR(50) NOT NULL DEFAULT '',
+              last_run_status VARCHAR(16) NOT NULL DEFAULT '',
+              last_run_stats TEXT NOT NULL DEFAULT '',
               created_time  TEXT NOT NULL,
               updated_time  TEXT NOT NULL,
               deleted     INTEGER NOT NULL DEFAULT 0
@@ -163,6 +174,7 @@ class Database:
               rule_ids      VARCHAR(2000) NOT NULL DEFAULT '[]',
               rule_names    TEXT NOT NULL DEFAULT '[]',
               match_coords  TEXT NOT NULL DEFAULT '[]',
+              status        VARCHAR(16) NOT NULL DEFAULT 'pending',
               created_time    TEXT NOT NULL,
               updated_time    TEXT NOT NULL,
               UNIQUE(sandbox_id, session_id)
@@ -183,12 +195,31 @@ class Database:
             )
             """,
             "CREATE INDEX IF NOT EXISTS idx_like_user ON like_message(user_id, created_time)",
+            """
+            CREATE TABLE IF NOT EXISTS session_scan (
+              id            VARCHAR(50) NOT NULL PRIMARY KEY,
+              sandbox_id    VARCHAR(50) NOT NULL,
+              session_id    VARCHAR(50) NOT NULL,
+              status        VARCHAR(16) NOT NULL DEFAULT 'queued',
+              rule_id       VARCHAR(50) NOT NULL DEFAULT '',
+              requested_time VARCHAR(32) NOT NULL,
+              acked_time    VARCHAR(32) NOT NULL DEFAULT '',
+              collection_id VARCHAR(50) NOT NULL DEFAULT '',
+              stats         TEXT NOT NULL DEFAULT '',
+              error         VARCHAR(1024) NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_scan_status ON session_scan(status, requested_time)",
         ]
         with self.connection() as conn:
             cur = conn.cursor()
             for statement in ddl:
                 cur.execute(statement)
             self._ensure_like_sandbox_column(cur)
+            self._ensure_rule_run_columns(cur)
+            self._ensure_collection_status(cur)
+            self._ensure_rule_session_column(cur)
+            self._ensure_scan_rule_column(cur)
             cur.close()
             conn.commit()
 
@@ -208,6 +239,49 @@ class Database:
             "ALTER TABLE like_message ADD COLUMN sandbox_id VARCHAR(50) NOT NULL DEFAULT ''"
         )
         logger.info("旧库补列: like_message.sandbox_id")
+
+    def _ensure_rule_run_columns(self, cur: Any) -> None:
+        """规则表新增立即执行相关列：旧库缺列时原位补列，保留原数据。"""
+        columns = {
+            "run_requested_time": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "last_run_time": "VARCHAR(32) NOT NULL DEFAULT ''",
+            "last_run_sandbox_id": "VARCHAR(50) NOT NULL DEFAULT ''",
+            "last_run_status": "VARCHAR(16) NOT NULL DEFAULT ''",
+            "last_run_stats": "TEXT NOT NULL DEFAULT ''",
+        }
+        names = self._table_columns(cur, "session_collection_rule")
+        for name, ddl in columns.items():
+            if name in names:
+                continue
+            cur.execute(f"ALTER TABLE session_collection_rule ADD COLUMN {name} {ddl}")
+            logger.info("旧库补列: session_collection_rule.%s", name)
+
+    def _ensure_collection_status(self, cur: Any) -> None:
+        """session_collection 新增 status：旧表缺列时原位补列，保留原数据。"""
+        if "status" not in self._table_columns(cur, "session_collection"):
+            cur.execute(
+                "ALTER TABLE session_collection ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'pending'"
+            )
+            logger.info("旧库补列: session_collection.status")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_collection_status ON session_collection(status)")
+
+    def _ensure_rule_session_column(self, cur: Any) -> None:
+        """规则表新增 session_id：按会话导入与正则规则共用同一张表。"""
+        if "session_id" in self._table_columns(cur, "session_collection_rule"):
+            return
+        cur.execute(
+            "ALTER TABLE session_collection_rule ADD COLUMN session_id VARCHAR(50) NOT NULL DEFAULT ''"
+        )
+        logger.info("旧库补列: session_collection_rule.session_id")
+
+    def _ensure_scan_rule_column(self, cur: Any) -> None:
+        """扫描任务关联规则 id：回执时回写该规则 last_run_*。"""
+        if "rule_id" in self._table_columns(cur, "session_scan"):
+            return
+        cur.execute(
+            "ALTER TABLE session_scan ADD COLUMN rule_id VARCHAR(50) NOT NULL DEFAULT ''"
+        )
+        logger.info("旧库补列: session_scan.rule_id")
 
     # ------------------------------------------------------------------ #
     def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
@@ -286,8 +360,8 @@ class Database:
         self.execute(
             """
             INSERT INTO session_collection_rule (id, name, pattern, description, enabled, sandbox_ids,
-                               schedule_iterval, created_time, updated_time, deleted)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
+                               session_id, schedule_iterval, created_time, updated_time, deleted)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
             """,
             (
                 rule_id,
@@ -296,6 +370,7 @@ class Database:
                 data.get("description", ""),
                 1 if data.get("enabled", True) else 0,
                 data.get("sandbox_ids", ""),
+                data.get("session_id", ""),
                 int(data.get("schedule_iterval") or 0),
                 now,
                 now,
@@ -313,6 +388,7 @@ class Database:
             "description": "description",
             "enabled": "enabled",
             "sandbox_ids": "sandbox_ids",
+            "session_id": "session_id",
             "schedule_iterval": "schedule_iterval",
         }
         sets: list[str] = []
@@ -341,6 +417,85 @@ class Database:
             self.execute("UPDATE session_collection_rule SET deleted = 1, updated_time = %s WHERE id = %s", (now_str(), rule_id))
         return self.get_rule(rule_id)
 
+    def request_rule_run(self, rule_id: str) -> dict[str, Any] | None:
+        """写入立即执行令牌；采集服务在下一次规则轮询时看到新令牌即触发强制扫描。"""
+        current = self.get_rule(rule_id)
+        if current is None or int(current.get("deleted") or 0):
+            return None
+        self.execute(
+            "UPDATE session_collection_rule SET run_requested_time = %s WHERE id = %s",
+            (new_run_token(), rule_id),
+        )
+        return self.get_rule(rule_id)
+
+    def queue_session_scan(self, rule: Mapping[str, Any]) -> dict[str, Any] | None:
+        """按会话规则入队扫描，并在规则列表里标成排队中。"""
+        rule_id = str(rule.get("id") or "")
+        current = self.get_rule(rule_id)
+        if current is None or int(current.get("deleted") or 0):
+            return None
+        boxes = [item.strip() for item in str(current.get("sandbox_ids") or "").split(",") if item.strip()]
+        session_id = str(current.get("session_id") or "").strip()
+        if len(boxes) != 1 or not session_id:
+            return current
+        self.create_scan(sandbox_id=boxes[0], session_id=session_id, rule_id=rule_id)
+        self.execute(
+            """
+            UPDATE session_collection_rule
+            SET last_run_time = %s, last_run_sandbox_id = %s, last_run_status = %s, last_run_stats = %s
+            WHERE id = %s
+            """,
+            (now_str(), boxes[0], "queued", dumps_json({"stats": {}, "error": ""}), rule_id),
+        )
+        return self.get_rule(rule_id)
+
+    def ack_rule_run(
+        self,
+        rule_id: str,
+        *,
+        sandbox_id: str,
+        status: str,
+        stats: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """采集服务回执执行结果：记录最近一次执行的时间、沙箱、状态与统计。"""
+        current = self.get_rule(rule_id)
+        if current is None:
+            return None
+        self.execute(
+            """
+            UPDATE session_collection_rule
+            SET last_run_time = %s, last_run_sandbox_id = %s, last_run_status = %s, last_run_stats = %s
+            WHERE id = %s
+            """,
+            (now_str(), sandbox_id, status, dumps_json(dict(stats)), rule_id),
+        )
+        return self.get_rule(rule_id)
+
+    def rule_version(self) -> str:
+        """规则集版本：规则增删改、执行令牌或待扫描会话变化时都会改变，供长轮询判断。"""
+        row = self.query_one(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(MAX(updated_time), '') AS u,
+                   COALESCE(MAX(run_requested_time), '') AS r
+            FROM session_collection_rule
+            """
+        ) or {}
+        scan = {"n": 0, "r": ""}
+        try:
+            scan = self.query_one(
+                """
+                SELECT COUNT(*) AS n,
+                       COALESCE(MAX(requested_time), '') AS r
+                FROM session_scan
+                WHERE status = %s
+                """,
+                ("queued",),
+            ) or scan
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 session_scan 版本失败: %s", exc)
+        return f"{row.get('n') or 0}|{row.get('u') or ''}|{row.get('r') or ''}|{scan.get('n') or 0}|{scan.get('r') or ''}"
+
     # ------------------------------------------------------------------ #
     # session_collection
     # ------------------------------------------------------------------ #
@@ -350,9 +505,10 @@ class Database:
         sandbox_id: str,
         user_id: str,
         rows: list[Mapping[str, Any]],
-    ) -> tuple[int, int, int, list[dict[str, Any]]]:
+    ) -> tuple[int, int, int, list[dict[str, Any]], list[str]]:
         inserted = updated = 0
         failures: list[dict[str, Any]] = []
+        ids: list[str] = []
 
         with self.connection() as conn:
             cur = conn.cursor()
@@ -366,6 +522,9 @@ class Database:
                         (sandbox_id, session_id),
                     )
                     existing = cur.fetchone()
+                    status = str(row.get("status") or "pending").strip() or "pending"
+                    if status not in {"pending", "active", "rejected"}:
+                        status = "pending"
                     values = (
                         new_id(),
                         sandbox_id,
@@ -375,6 +534,7 @@ class Database:
                         dumps_json(row.get("ruleIds") or []),
                         dumps_json(row.get("ruleNames") or []),
                         dumps_json(row.get("matchCoords") or []),
+                        status,
                         collected_at,
                     )
                     if existing:
@@ -399,19 +559,21 @@ class Database:
                             ),
                         )
                         updated += 1
+                        ids.append(str(existing["id"]))
                     else:
                         cur.execute(
                             self.adapt(
                                 """
                                 INSERT INTO session_collection
                                   (id, sandbox_id, user_id, session_id, session_title,
-                                   rule_ids, rule_names, match_coords, created_time, updated_time)
-                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                   rule_ids, rule_names, match_coords, status, created_time, updated_time)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                                 """
                             ),
                             (*values, collected_at),
                         )
                         inserted += 1
+                        ids.append(str(values[0]))
                 except Exception as exc:  # noqa: BLE001
                     failures.append(
                         {"index": index, "sessionId": str(row.get("sessionId") or ""), "reason": str(exc)}
@@ -419,7 +581,7 @@ class Database:
             cur.close()
             if self.driver == "sqlite":
                 conn.commit()
-        return inserted, updated, len(failures), failures
+        return inserted, updated, len(failures), failures, ids
 
     def list_collections(
         self,
@@ -429,6 +591,7 @@ class Database:
         rule_id: str | None = None,
         start_time: str | None = None,
         end_time: str | None = None,
+        status: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[int, list[dict[str, Any]]]:
@@ -453,6 +616,9 @@ class Database:
         if end_time:
             where.append("updated_time <= %s")
             params.append(end_time)
+        if status:
+            where.append("status = %s")
+            params.append(status)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         total = self.query_one(f"SELECT COUNT(*) AS n FROM session_collection{clause}", tuple(params))["n"]
         rows = self.query_all(
@@ -465,6 +631,104 @@ class Database:
         rule_count = int(self.query_one("SELECT COUNT(*) AS n FROM session_collection_rule WHERE deleted = 0")["n"])
         collection_count = int(self.query_one("SELECT COUNT(*) AS n FROM session_collection")["n"])
         return rule_count, collection_count
+
+    def get_collection(self, collection_id: str) -> dict[str, Any] | None:
+        return self.query_one("SELECT * FROM session_collection WHERE id = %s", (collection_id,))
+
+    def set_collection_status(self, collection_id: str, status: str) -> dict[str, Any] | None:
+        current = self.get_collection(collection_id)
+        if current is None:
+            return None
+        self.execute(
+            "UPDATE session_collection SET status = %s, updated_time = %s WHERE id = %s",
+            (status, now_str(), collection_id),
+        )
+        return self.get_collection(collection_id)
+
+    # ------------------------------------------------------------------ #
+    # session_scan：按会话导入回放集
+    # ------------------------------------------------------------------ #
+    def create_scan(self, *, sandbox_id: str, session_id: str, rule_id: str = "") -> dict[str, Any]:
+        scan_id = new_id()
+        now = new_run_token()
+        self.execute(
+            """
+            INSERT INTO session_scan
+              (id, sandbox_id, session_id, rule_id, status, requested_time, acked_time, collection_id, stats, error)
+            VALUES (%s, %s, %s, %s, 'queued', %s, '', '', '', '')
+            """,
+            (scan_id, sandbox_id, session_id, rule_id, now),
+        )
+        return self.get_scan(scan_id)  # type: ignore[return-value]
+
+    def get_scan(self, scan_id: str) -> dict[str, Any] | None:
+        return self.query_one("SELECT * FROM session_scan WHERE id = %s", (scan_id,))
+
+    def list_queued_scans(self) -> list[dict[str, Any]]:
+        try:
+            return self.query_all(
+                "SELECT * FROM session_scan WHERE status = %s ORDER BY requested_time ASC, id ASC",
+                ("queued",),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 session_scan 队列失败: %s", exc)
+            return []
+
+    def list_scans(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        cap = min(max(1, int(limit)), 100)
+        try:
+            return self.query_all(
+                "SELECT * FROM session_scan ORDER BY requested_time DESC, id DESC LIMIT %s",
+                (cap,),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 session_scan 列表失败: %s", exc)
+            return []
+
+    def ack_scan(
+        self,
+        scan_id: str,
+        *,
+        status: str,
+        sandbox_id: str,
+        stats: Mapping[str, Any],
+        collection_id: str = "",
+        error: str = "",
+    ) -> dict[str, Any] | None:
+        current = self.get_scan(scan_id)
+        if current is None:
+            return None
+        self.execute(
+            """
+            UPDATE session_scan
+            SET status = %s, acked_time = %s, collection_id = %s, stats = %s, error = %s
+            WHERE id = %s
+            """,
+            (
+                status,
+                now_str(),
+                collection_id,
+                dumps_json(dict(stats)),
+                error,
+                scan_id,
+            ),
+        )
+        row = self.get_scan(scan_id)
+        linked = str(current.get("rule_id") or "").strip()
+        if linked:
+            payload: dict[str, Any] = {
+                "runRequestedTime": str(current.get("requested_time") or ""),
+                "stats": dict(stats),
+            }
+            if error:
+                payload["error"] = error
+            self.ack_rule_run(
+                linked,
+                sandbox_id=sandbox_id or str(current.get("sandbox_id") or ""),
+                status=status,
+                stats=payload,
+            )
+        return row
 
     # ------------------------------------------------------------------ #
     # like_message：会话点赞 / 点踩（trace_id 唯一）

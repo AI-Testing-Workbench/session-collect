@@ -119,7 +119,7 @@ class Scanner:
         for line in describe_run_params(kind, force, dry_run, ignore_dedup):
             logger.info("  %s", line)
         try:
-            if kind == "scheduled":
+            if kind in ("scheduled", "requested"):
                 self.state.cleanup()
 
             sessions, _ = self.agent.list_sessions_paged(
@@ -269,18 +269,64 @@ class Scanner:
             self.lock.release()
 
     # ------------------------------------------------------------------ #
+    def run_session(self, session_id: str) -> dict[str, Any]:
+        if not self.lock.acquire(blocking=False):
+            logger.info("已有采集任务在执行，跳过本次 session 扫描")
+            raise ScanInProgress("scan in progress")
+        started = time.monotonic()
+        try:
+            archive = self.agent.export_session(session_id)
+            if not isinstance(archive, dict) or not isinstance(archive.get("messages"), list):
+                raise RuntimeError(f"会话 {session_id} 导出结果非法")
+            coords = tool_messages(archive)
+            collected_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            row = session_row(archive, coords, collected_at, session_id)
+            result: dict[str, Any] = {
+                "sessionId": session_id,
+                "messages": len(coords),
+                "inserted": 0,
+                "updated": 0,
+                "failed": 0,
+                "collectionId": "",
+                "durationMs": 0,
+            }
+            if row is None:
+                result["durationMs"] = int((time.monotonic() - started) * 1000)
+                logger.info("会话扫描无成功工具调用: session=%s", session_id)
+                return result
+            stored = self.manage.store_collections(
+                sandbox_id=self.settings.sandbox_id,
+                user_id=self.settings.user_id,
+                rows=[row],
+            )
+            ids = stored.get("ids") if isinstance(stored.get("ids"), list) else []
+            result["inserted"] = int(stored.get("inserted") or 0)
+            result["updated"] = int(stored.get("updated") or 0)
+            result["failed"] = int(stored.get("failed") or 0)
+            result["collectionId"] = str(ids[0]) if ids else ""
+            result["durationMs"] = int((time.monotonic() - started) * 1000)
+            logger.info("会话扫描完成: session=%s messages=%d collection=%s", session_id, result["messages"], result["collectionId"])
+            return result
+        except Exception:
+            logger.exception("会话扫描异常终止: session=%s", session_id)
+            raise
+        finally:
+            self.lock.release()
+
+    # ------------------------------------------------------------------ #
     def run_scheduled(
         self,
         *,
         last_end_ms: int | None,
         now_ms: int | None = None,
         force: bool = False,
+        kind: str = "scheduled",
         run_id: int | None = None,
     ) -> RunStats:
         now = int(now_ms if now_ms is not None else time.time() * 1000)
         fallback = now - self.settings.lookback_hours * 3600 * 1000
         start = fallback if last_end_ms is None else max(last_end_ms - self.settings.overlap_seconds * 1000, fallback)
-        return self.run_once(start_ms=start, end_ms=now, kind="scheduled", force=force, run_id=run_id)
+        return self.run_once(start_ms=start, end_ms=now, kind=kind, force=force, run_id=run_id)
 
 
 # ---------------------------------------------------------------------- #
@@ -290,6 +336,7 @@ def describe_run_params(kind: str, force: bool, dry_run: bool, ignore_dedup: boo
     """把 kind / 窗口 / 三个开关的含义逐项拆成单行，逐条记录，避免多行日志被拆开重排。"""
     kind_text = {
         "scheduled": "定时扫描（按生效间隔触发）",
+        "requested": "立即执行（manage 下发令牌触发）",
         "manual": "手动扫描（POST /api/v1/scan）",
         "backfill": "补采（POST /api/v1/backfill，按指定时间区间）",
     }.get(kind, f"未知类型 {kind}")
@@ -308,7 +355,7 @@ def describe_run_params(kind: str, force: bool, dry_run: bool, ignore_dedup: boo
         "参数说明:",
         f"- kind={kind}：{kind_text}",
     ]
-    if kind == "scheduled":
+    if kind in ("scheduled", "requested"):
         lines.extend(
             [
                 "- 命中条件：规则需 enabled=1、deleted=0、配置了沙箱集合且包含当前 sandboxId，且 scheduleIerval>0（秒）",
@@ -496,6 +543,116 @@ def to_row(
         "ruleIds": [hit.rule_id for hit in hits],
         "ruleNames": [hit.rule_name for hit in hits],
         "matchCoords": [{"ruleId": hit.rule_id, "coords": hit.coords} for hit in hits],
+        "collectedAt": collected_at,
+    }
+
+
+SCAN_LIMIT = 100
+SCAN_RULE = "session-tools"
+SCAN_NAME = "会话工具回放"
+
+
+def _info(raw: Mapping[str, Any]) -> Mapping[str, Any]:
+    info = raw.get("info") if isinstance(raw.get("info"), Mapping) else raw
+    return info if isinstance(info, Mapping) else {}
+
+
+def _parts(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    parts = raw.get("parts")
+    return [item for item in parts if isinstance(item, Mapping)] if isinstance(parts, list) else []
+
+
+def tool_status(part: Mapping[str, Any]) -> str:
+    state = part.get("state") if isinstance(part.get("state"), Mapping) else {}
+    return str(state.get("status") or "")
+
+
+def tool_ok(parts: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    tools = [part for part in parts if str(part.get("type") or "") == "tool"]
+    if not tools:
+        return []
+    for part in tools:
+        status = tool_status(part)
+        if status != "completed":
+            return []
+        state = part.get("state") if isinstance(part.get("state"), Mapping) else {}
+        if state.get("error"):
+            return []
+    return list(tools)
+
+
+def shot_of(parts: Sequence[Mapping[str, Any]]) -> str | None:
+    for part in parts:
+        if str(part.get("type") or "") != "step-start":
+            continue
+        shot = part.get("snapshot")
+        if isinstance(shot, str) and shot.strip():
+            return shot
+    return None
+
+
+def tool_messages(
+    archive: Mapping[str, Any],
+    limit: int = SCAN_LIMIT,
+) -> list[dict[str, Any]]:
+    messages = archive.get("messages")
+    rows = [item for item in messages if isinstance(item, Mapping)] if isinstance(messages, list) else []
+    info = archive.get("info") if isinstance(archive.get("info"), Mapping) else {}
+    folder = str(info.get("directory") or "").strip() or None
+    out: list[dict[str, Any]] = []
+    cap = max(1, int(limit))
+    for raw in rows:
+        msg = _info(raw)
+        if str(msg.get("role") or "") != "assistant":
+            continue
+        mid = str(msg.get("id") or "").strip()
+        if not mid:
+            continue
+        parts = _parts(raw)
+        tools = tool_ok(parts)
+        if not tools:
+            continue
+        shot = shot_of(parts)
+        first = tools[0]
+        pid = str(first.get("id") or "").strip() or None
+        out.append(
+            {
+                "field": "tool.output",
+                "messageId": mid,
+                "partId": pid,
+                "role": "assistant",
+                "snapshot": shot,
+                "directory": folder,
+                "start": 0,
+                "end": 0,
+                "line": 1,
+                "column": 1,
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def session_row(
+    archive: Mapping[str, Any],
+    coords: Sequence[Mapping[str, Any]],
+    collected_at: str,
+    session_id: str = "",
+) -> dict[str, Any] | None:
+    info = archive.get("info") if isinstance(archive.get("info"), Mapping) else {}
+    sid = str((info or {}).get("id") or session_id)
+    if not sid or not coords:
+        return None
+    folder = str((info or {}).get("directory") or "").strip() or None
+    return {
+        "sessionId": sid,
+        "sessionTitle": str((info or {}).get("title") or ""),
+        "directory": folder,
+        "ruleIds": [SCAN_RULE],
+        "ruleNames": [SCAN_NAME],
+        "matchCoords": [{"ruleId": SCAN_RULE, "coords": list(coords)}],
+        "status": "active",
         "collectedAt": collected_at,
     }
 

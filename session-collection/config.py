@@ -112,6 +112,7 @@ class Settings:
     manage_retries: int = 3
 
     rule_poll_seconds: int = 60
+    rule_poll_wait_seconds: int = 25
     scan_interval_seconds: int = 3600
     scan_on_start: bool = False
     lookback_hours: int = 24
@@ -161,6 +162,7 @@ class Settings:
             manage_timeout_seconds=_env_float("MANAGE_TIMEOUT_SECONDS", default=10.0),
             manage_retries=max(1, _env_int("MANAGE_RETRIES", default=3)),
             rule_poll_seconds=max(5, _env_int("RULE_POLL_SECONDS", default=60)),
+            rule_poll_wait_seconds=min(max(0, _env_int("RULE_POLL_WAIT_SECONDS", default=25)), 30),
             scan_interval_seconds=max(60, _env_int("SCAN_INTERVAL_SECONDS", default=3600)),
             scan_on_start=_env_bool("SCAN_ON_START", default=False),
             lookback_hours=max(1, _env_int("LOOKBACK_HOURS", default=24)),
